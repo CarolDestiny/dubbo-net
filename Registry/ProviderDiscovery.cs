@@ -38,9 +38,13 @@ namespace DubboNet.Registry
             public bool IsConnected => _client.IsConnected;
             public Task<org.apache.zookeeper.data.Stat> ExistsAsync(
                 string path,
-                Watcher watcher = null) => _client.ExistsAsync(path, watcher);
-            public async Task<IReadOnlyList<string>> GetChildrenAsync(string path, Watcher watcher) =>
-                (await _client.GetChildrenAsync(path, watcher).ConfigureAwait(false))?.Children;
+                int retryTime,
+                Watcher watcher = null) => _client.ExistsAsync(path, watcher, retryTime);
+            public async Task<IReadOnlyList<string>> GetChildrenAsync(
+                string path,
+                int retryTime,
+                Watcher watcher) =>
+                (await _client.GetChildrenAsync(path, watcher, retryTime).ConfigureAwait(false))?.Children;
         }
 
         private readonly IProviderRegistryAdapter _adapter;

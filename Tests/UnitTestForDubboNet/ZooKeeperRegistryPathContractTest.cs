@@ -32,6 +32,7 @@ namespace UnitTestForDubboNet
             public bool IsConnected { get; set; } = true;
             public Dictionary<string, Stat> Nodes { get; } = new();
             public List<string> ExistingPaths { get; } = new();
+            public List<int> ExistsRetryTimes { get; } = new();
             public List<string>? Children { get; set; } = new();
             public Watcher? ReceivedWatcher { get; private set; }
             public Watcher? ExistenceWatcher { get; private set; }
@@ -39,10 +40,12 @@ namespace UnitTestForDubboNet
             public Func<string, Task<IReadOnlyList<string>>>? ChildrenReader { get; set; }
             public string? LastChildrenPath { get; private set; }
             public int ChildrenReads { get; private set; }
+            public List<int> ChildrenRetryTimes { get; } = new();
 
-            public Task<Stat> ExistsAsync(string path, Watcher? watcher = null)
+            public Task<Stat> ExistsAsync(string path, int retryTime, Watcher? watcher = null)
             {
                 ExistingPaths.Add(path);
+                ExistsRetryTimes.Add(retryTime);
                 if (watcher != null)
                 {
                     ExistenceWatcher = watcher;
@@ -52,9 +55,10 @@ namespace UnitTestForDubboNet
                 return Task.FromResult(stat!);
             }
 
-            public Task<IReadOnlyList<string>> GetChildrenAsync(string path, Watcher watcher)
+            public Task<IReadOnlyList<string>> GetChildrenAsync(string path, int retryTime, Watcher watcher)
             {
                 ChildrenReads++;
+                ChildrenRetryTimes.Add(retryTime);
                 LastChildrenPath = path;
                 ReceivedWatcher = watcher;
                 return ChildrenReader != null
@@ -143,6 +147,34 @@ namespace UnitTestForDubboNet
         }
 
         [Fact]
+        public async Task ZooKeeperDiscovery_RetriesUnavailableSnapshotsWithoutPerRequestRetries()
+        {
+            const string providerPath = "/apps/com.foo.Service/providers";
+            var zooKeeper = new FakeProviderZooKeeper();
+            zooKeeper.Nodes[providerPath] = NodeWithChildren(1);
+            zooKeeper.ChildrenReader = _ =>
+                Task.FromResult<IReadOnlyList<string>>(null!);
+            var retryPolicy = new ProviderRegistryRetryPolicy(
+                maxAttempts: 3,
+                delayAsync: _ => Task.CompletedTask);
+            using var discovery = ProviderDiscovery.ForZooKeeper(
+                zooKeeper,
+                "/apps/",
+                new DubboClientZookeeperWatcher(null!),
+                () => { },
+                retryPolicy: retryPolicy);
+
+            ProviderRegistrySnapshot result =
+                await discovery.GetProviderEndPointsAsync("com.foo.Service");
+
+            Assert.Equal(ProviderRegistrySnapshotState.Unavailable, result.State);
+            Assert.Equal(3, zooKeeper.ChildrenReads);
+            Assert.NotEmpty(zooKeeper.ExistsRetryTimes);
+            Assert.All(zooKeeper.ExistsRetryTimes, retryTime => Assert.Equal(0, retryTime));
+            Assert.All(zooKeeper.ChildrenRetryTimes, retryTime => Assert.Equal(0, retryTime));
+        }
+
+        [Fact]
         public async Task ZooKeeperDiscovery_ExistingProvidersPassesWatcherAndSignalsRecovery()
         {
             var zooKeeper = new FakeProviderZooKeeper();
@@ -162,6 +194,9 @@ namespace UnitTestForDubboNet
             Assert.Equal("127.0.0.1:20880", result.EndPoints[0].EndPoint.ToString());
             Assert.IsAssignableFrom<IProviderChangeWatch>(zooKeeper.ReceivedWatcher);
             Assert.Equal(1, zooKeeper.ChildrenReads);
+            Assert.NotEmpty(zooKeeper.ExistsRetryTimes);
+            Assert.All(zooKeeper.ExistsRetryTimes, retryTime => Assert.Equal(0, retryTime));
+            Assert.All(zooKeeper.ChildrenRetryTimes, retryTime => Assert.Equal(0, retryTime));
             Assert.Equal(1, recoveries);
         }
 
@@ -367,6 +402,8 @@ namespace UnitTestForDubboNet
             Assert.Equal("no provider in [com.foo.Service]", result.ErrorInfo);
             Assert.Empty(result.EndPoints);
             Assert.Equal(1, zooKeeper.ChildrenReads);
+            Assert.All(zooKeeper.ExistsRetryTimes, retryTime => Assert.Equal(0, retryTime));
+            Assert.All(zooKeeper.ChildrenRetryTimes, retryTime => Assert.Equal(0, retryTime));
             Assert.Equal(1, recoveries);
             Assert.Equal(new[] { providerPath }, zooKeeper.ExistenceWatchPaths);
         }

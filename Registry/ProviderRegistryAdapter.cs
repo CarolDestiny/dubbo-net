@@ -104,8 +104,10 @@ namespace DubboNet.Registry
     internal interface IProviderZooKeeper
     {
         bool IsConnected { get; }
-        Task<Stat> ExistsAsync(string path, Watcher watcher = null);
-        Task<IReadOnlyList<string>> GetChildrenAsync(string path, Watcher watcher);
+        // Retry counts are explicit to keep per-request retries from multiplying
+        // the snapshot-level retry policy owned by ProviderDiscovery.
+        Task<Stat> ExistsAsync(string path, int retryTime, Watcher watcher = null);
+        Task<IReadOnlyList<string>> GetChildrenAsync(string path, int retryTime, Watcher watcher);
     }
 
     internal interface IProviderChangeWatch
@@ -191,7 +193,8 @@ namespace DubboNet.Registry
             string servicePathForLookup = $"{_rootPath}{serviceName}";
             try
             {
-                Stat stat = await _zookeeper.ExistsAsync(fullPath).ConfigureAwait(false);
+                Stat stat = await _zookeeper
+                    .ExistsAsync(fullPath, retryTime: 0).ConfigureAwait(false);
                 if (stat == null)
                 {
                     if (!_zookeeper.IsConnected)
@@ -203,10 +206,12 @@ namespace DubboNet.Registry
                     // is created between the two operations: an existing service
                     // can proceed through its children, while a missing service
                     // retains a NodeCreated watch for a later refresh.
-                    await _zookeeper.ExistsAsync(servicePathForLookup).ConfigureAwait(false);
+                    await _zookeeper
+                        .ExistsAsync(servicePathForLookup, retryTime: 0).ConfigureAwait(false);
                     RegisterWatch(servicePathForLookup, serviceName, onChanged);
                     Stat serviceStat = await _zookeeper
-                        .ExistsAsync(servicePathForLookup, this).ConfigureAwait(false);
+                        .ExistsAsync(servicePathForLookup, retryTime: 0, watcher: this)
+                        .ConfigureAwait(false);
                     if (serviceStat == null)
                     {
                         return Failure(serviceName, ProviderRegistrySnapshotState.Empty,
@@ -217,14 +222,16 @@ namespace DubboNet.Registry
                     // existence watch was being installed. Read the service
                     // children so the current state is not lost.
                     IReadOnlyList<string> serviceChildren = await _zookeeper
-                        .GetChildrenAsync(servicePathForLookup, this).ConfigureAwait(false);
+                        .GetChildrenAsync(servicePathForLookup, retryTime: 0, watcher: this)
+                        .ConfigureAwait(false);
                     if (serviceChildren == null)
                     {
                         return Failure(serviceName, ProviderRegistrySnapshotState.Unavailable,
                             $"GetChildrenAsync error [{serviceName}]");
                     }
 
-                    stat = await _zookeeper.ExistsAsync(fullPath).ConfigureAwait(false);
+                    stat = await _zookeeper
+                        .ExistsAsync(fullPath, retryTime: 0).ConfigureAwait(false);
                     if (stat == null)
                     {
                         return Failure(serviceName, ProviderRegistrySnapshotState.Empty,
@@ -235,8 +242,9 @@ namespace DubboNet.Registry
                 if (stat.getNumChildren() > 0)
                     _onRegistryRecovered();
                 RegisterWatch(fullPath, serviceName, onChanged);
-                IReadOnlyList<string> children =
-                    await _zookeeper.GetChildrenAsync(fullPath, this).ConfigureAwait(false);
+                IReadOnlyList<string> children = await _zookeeper
+                    .GetChildrenAsync(fullPath, retryTime: 0, watcher: this)
+                    .ConfigureAwait(false);
                 if (children == null)
                 {
                     // A provider node can disappear after Exists succeeds but
@@ -244,7 +252,8 @@ namespace DubboNet.Registry
                     // re-arm its existence watch instead of misreporting a
                     // transient backend outage.
                     Stat current = await _zookeeper
-                        .ExistsAsync(fullPath, this).ConfigureAwait(false);
+                        .ExistsAsync(fullPath, retryTime: 0, watcher: this)
+                        .ConfigureAwait(false);
                     return current == null
                         ? Failure(serviceName, ProviderRegistrySnapshotState.Empty,
                             $"no provider in [{serviceName}]")
