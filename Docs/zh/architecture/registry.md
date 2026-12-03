@@ -17,11 +17,11 @@
 | ZooKeeper | `ZooKeeperProviderRegistry` 读取接口 `providers` 路径下的 `dubbo://`、`tri://` 子节点并规范化端点；只收录 host 能解析为 IP 地址的记录，不做 DNS 解析。 | 适配器用共享 watcher 将一次性 children watch 转成服务级快照失效通知。空的 `providers` 目录同样安装 watch；目录尚未创建时观察服务目录。 |
 | Nacos Naming | `NacosProviderRegistry` 按接口及分组查询实例，只使用健康、已启用的实例。 | 通过 `MyNacos` 的 Naming 订阅产生同一种服务级失效通知。 |
 
-空快照、暂时不可用、无效请求和权限错误由状态区分。ZooKeeper 子节点全部被过滤时是空端点快照；SDK/连接异常不伪装成空结果。ZooKeeper 的 `BadArguments`、Nacos 无效参数映射为无效请求；ZooKeeper 的 `NoAuth`/`AuthFailed` 与 Nacos 的 `NO_RIGHT` 映射为权限错误。
+空快照、暂时不可用、无效请求和权限错误由状态区分。ZooKeeper 子节点全部被过滤时是空端点快照；缺少端口或端口为零的 URL 逐项忽略，避免异常注册数据使其他健康节点的快照也不可用；SDK/连接异常不伪装成空结果。ZooKeeper 的 `BadArguments`、Nacos 无效参数映射为无效请求；ZooKeeper 的 `NoAuth`/`AuthFailed` 与 Nacos 的 `NO_RIGHT` 映射为权限错误。
 
 ## 变化与状态更新
 
-ZooKeeper 与 Nacos 的事件都被转换为服务级快照失效通知。发现层在收到通知后重新读取完整快照；通知若与初始读取并发，会等当前读取结束再触发刷新，避免被在途查询合并吞掉。若服务已有 Driver，就重新发现并更新候选；若只有元数据缓存，就刷新该缓存；两者都没有时，不因通知创建 Driver。变化通知不会重放业务请求。
+ZooKeeper 与 Nacos 的事件都被转换为服务级快照失效通知。发现层在收到通知后重新读取完整快照；通知若与初始读取并发，会排队等待当前读取结束（包括读取抛异常）再触发刷新，避免同步订阅回调重入查询，也避免被在途查询合并吞掉。若服务已有 Driver，或首次快照仍在应用中，就重新发现并更新候选及序号，防止通知后再装入旧的首次快照；若只有元数据缓存，就刷新该缓存；Driver、在途应用和元数据缓存都没有时，不因通知创建 Driver。变化通知不会重放业务请求。
 
 `Available` 快照更新 Driver；端点未变化时跳过缓存元数据刷新，元数据自身的独立订阅仍处理仅元数据变化的情况；确认 `Empty` 时清空已有 Driver 候选并刷新缓存元数据；`Unavailable` 等失败状态只记录，不清空候选。ZooKeeper 断线或会话过期仍由原连接 watcher 处理；会话恢复后按服务重新读取并安装 watches。
 

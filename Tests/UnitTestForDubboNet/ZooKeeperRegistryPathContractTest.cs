@@ -67,6 +67,32 @@ namespace UnitTestForDubboNet
             }
         }
 
+        [Theory]
+        [InlineData("tri://127.0.0.1/com.foo.Service", true)]
+        [InlineData("tri://127.0.0.1/com.foo.Service", false)]
+        [InlineData("dubbo://127.0.0.1:0/com.foo.Service", true)]
+        [InlineData("dubbo://127.0.0.1:0/com.foo.Service", false)]
+        public async Task ZooKeeperDiscovery_InvalidProviderPortsDoNotPoisonTheSnapshot(
+            string invalidProvider, bool hasValidProvider)
+        {
+            var zooKeeper = new FakeProviderZooKeeper();
+            zooKeeper.Children!.Add(Uri.EscapeDataString(invalidProvider));
+            if (hasValidProvider)
+                zooKeeper.Children.Add(Uri.EscapeDataString("tri://127.0.0.1:20880/com.foo.Service"));
+            zooKeeper.Nodes["/apps/com.foo.Service/providers"] = NodeWithChildren(zooKeeper.Children.Count);
+            using var discovery = ProviderDiscovery.ForZooKeeper(zooKeeper, "/apps/",
+                new DubboClientZookeeperWatcher(null!), () => { },
+                retryPolicy: new ProviderRegistryRetryPolicy(delayAsync: _ => Task.CompletedTask));
+
+            ProviderRegistrySnapshot result = await discovery.GetProviderEndPointsAsync("com.foo.Service");
+
+            Assert.Equal(hasValidProvider ? ProviderRegistrySnapshotState.Available
+                : ProviderRegistrySnapshotState.Empty, result.State);
+            if (hasValidProvider) Assert.Equal(20880, Assert.Single(result.EndPoints).EndPoint.Port);
+            else Assert.Empty(result.EndPoints);
+            Assert.Equal(1, zooKeeper.ChildrenReads);
+        }
+
         [Fact]
         public async Task ZooKeeperDiscovery_MissingServiceIsEmptyAndWatchedForCreation()
         {

@@ -138,7 +138,9 @@ namespace DubboNet.Registry
                 // A one-shot notification can race the initial read. Do not let
                 // coalescing turn that invalidation into the same stale snapshot;
                 // evict this exact completed lookup before dispatching the refresh.
-                _ = DispatchAfterLookupAsync(pending, pending.Value, change.ServiceName);
+                // Subscription callbacks may run synchronously inside the Lazy's factory.
+                // Queue the wait so they cannot recursively evaluate pending.Value.
+                _ = Task.Run(() => DispatchAfterLookupAsync(pending, change.ServiceName));
                 return Task.CompletedTask;
             }
 
@@ -147,26 +149,31 @@ namespace DubboNet.Registry
 
         private async Task DispatchAfterLookupAsync(
             Lazy<Task<ProviderRegistrySnapshot>> pending,
-            Task<ProviderRegistrySnapshot> lookup,
             string serviceName)
         {
             try
             {
-                await lookup.ConfigureAwait(false);
+                await pending.Value.ConfigureAwait(false);
+            }
+            catch (ObjectDisposedException)
+            {
+                return;
+            }
+            catch (Exception exception)
+            {
+                // The invalidation is independent of the failed read. It still needs
+                // a fresh lookup, otherwise this one-shot notification is lost.
+                MyLogger.LogWarning(
+                    $"[ProviderDiscovery] lookup before change refresh for {serviceName} failed: {exception.Message}");
+            }
+            finally
+            {
                 _inFlight.RemoveExact(
                     new KeyValuePair<string, Lazy<Task<ProviderRegistrySnapshot>>>(
                         serviceName,
                         pending));
-                await DispatchRegistryChangedAsync(serviceName).ConfigureAwait(false);
             }
-            catch (ObjectDisposedException)
-            {
-            }
-            catch (Exception exception)
-            {
-                MyLogger.LogWarning(
-                    $"[ProviderDiscovery] change refresh for {serviceName} failed: {exception.Message}");
-            }
+            await DispatchRegistryChangedAsync(serviceName).ConfigureAwait(false);
         }
 
         private async Task DispatchRegistryChangedAsync(string serviceName)

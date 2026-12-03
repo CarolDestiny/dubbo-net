@@ -1319,7 +1319,13 @@ namespace DubboNet.Clients
             {
                 return;
             }
-            if (HasServiceDriver(serviceName))
+            bool hasPendingApplication;
+            lock (_providerSnapshotSequences)
+                hasPendingApplication = _providerSnapshotSequences.ContainsKey(serviceName);
+            // The initial read can finish before its caller creates the driver.
+            // Refresh in that window too, so the notification advances the same
+            // sequence watermark and prevents the older snapshot from being installed.
+            if (hasPendingApplication || HasServiceDriver(serviceName))
             {
                 await ReflushProviderAsync(serviceName).ConfigureAwait(false);
             }

@@ -77,6 +77,43 @@ public partial class BinaryTripleHttp2Test
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
+    public async Task InitialDiscoveryCannotInstallASnapshotSupersededBeforeDriverCreation(bool removed)
+    {
+        await using var oldProvider = await Server.StartAsync();
+        await using var newProvider = await Server.StartAsync();
+        using var fixture = new RegistryRecoveryClient(oldProvider.Port);
+        using var application = fixture.BeginApplication("demo.Service");
+        RegistryRead pending = fixture.Registry.PauseNextRead();
+        Task<ProviderRegistrySnapshot> lookup = fixture.DiscoverAsync("demo.Service");
+        await pending.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        if (removed) fixture.Registry.SetFailure(ProviderRegistrySnapshotState.Empty);
+        else fixture.Registry.SetProvider(newProvider.Port);
+        await fixture.Registry.NotifyAsync();
+        pending.Complete();
+        ProviderRegistrySnapshot oldSnapshot = await lookup.WaitAsync(TimeSpan.FromSeconds(5));
+        // Hold the first caller's application until the notification callback finishes.
+        await fixture.WaitForRefreshAsync();
+        Assert.False(application.Apply(oldSnapshot));
+
+        if (removed)
+        {
+            var result = await fixture.Client.QueryAsync(BinaryTripleTransportTest.Invocation)
+                .WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.False(result.QuerySuccess);
+            Assert.Contains("no provider", result.ErrorMeaasge);
+            Assert.Empty(newProvider.Bodies);
+        }
+        else
+        {
+            await AssertSuccessfulCallAsync(fixture.Client);
+            Assert.Single(newProvider.Bodies);
+        }
+        Assert.Empty(oldProvider.Bodies);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     public async Task NotificationsDuringAReadEventuallyRouteOnlyToTheLatestProvider(bool queryEmptyDriver)
     {
         await using var oldProvider = await Server.StartAsync();

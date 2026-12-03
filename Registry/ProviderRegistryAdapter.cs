@@ -409,6 +409,11 @@ namespace DubboNet.Registry
                         MyLogger.LogWarning($"[GetSeviceProviderEndPoints] IPAddress.TryParse error {child}");
                         continue;
                     }
+                    if (endpointUri.Port <= 0)
+                    {
+                        MyLogger.LogWarning($"[GetSeviceProviderEndPoints] Invalid provider port {child}");
+                        continue;
+                    }
                     endPoints.Add(DubboServiceEndPointInfo.GetDubboServiceEndPointInfo(endpointUri));
                 }
 
