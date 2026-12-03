@@ -25,7 +25,9 @@ ZooKeeper and Nacos events are converted to service-level snapshot invalidations
 
 An `Available` snapshot updates the driver; a confirmed `Empty` snapshot clears existing candidates and refreshes cached metadata; `Unavailable` and other failures are logged without clearing candidates. ZooKeeper connection loss and session expiration remain handled by the existing connection watcher; after recovery, services are reread and watches reinstalled.
 
-Discovery assigns a local sequence to each completed snapshot, independently of backend revisions. The client applies snapshots in that order so a delayed caller cannot overwrite newer endpoints. The recovery reload admits one task at a time and releases that guard even if a refresh throws, allowing the next recovery signal to retry.
+Discovery assigns a local sequence to each completed snapshot, independently of backend revisions. The client applies snapshots in that order so a delayed caller cannot overwrite newer endpoints. The shared watermark exists only while discovery/application operations overlap and is removed after the last caller finishes, including cancellation and failure. A business query makes at most three discovery attempts before reporting unstable discovery; it never applies an older snapshot to satisfy that budget. The recovery reload admits one task at a time and releases that guard even if a refresh throws, allowing the next recovery signal to retry.
+
+Metadata resolution requires a nonempty `Available` snapshot. An `Empty` result is a recoverable discovery failure, so a temporary absence of providers does not write a permanent negative Telnet cache entry or produce a misleading provider-version error.
 
 ## Subscription and connection lifetime
 

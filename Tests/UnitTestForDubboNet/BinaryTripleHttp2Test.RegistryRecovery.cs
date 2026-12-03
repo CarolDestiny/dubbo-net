@@ -19,6 +19,8 @@ using DubboNet.Clients;
 using DubboNet.Clients.DataModle;
 using DubboNet.DubboService.DataModle;
 using DubboNet.Registry;
+using DubboNet.Metadata;
+using System.Collections;
 using System.Reflection;
 using System.Threading.Channels;
 
@@ -134,8 +136,10 @@ public partial class BinaryTripleHttp2Test
         // If this path no longer captures a context, it may finish before the watch instead.
         await Task.WhenAny(refresh, caller.Posted.Task).WaitAsync(TimeSpan.FromSeconds(5));
         await fixture.WaitForRefreshAsync();
+        Assert.Equal(1, fixture.SnapshotApplications.Count);
         caller.Resume();
         await refresh.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Empty(fixture.SnapshotApplications);
 
         int registryReads = fixture.Registry.Reads;
         await AssertSuccessfulCallAsync(fixture.Client);
@@ -181,6 +185,156 @@ public partial class BinaryTripleHttp2Test
         Assert.Equal(2, fixture.Registry.Reads);
         await AssertSuccessfulCallAsync(fixture.Client);
         Assert.Equal(2, server.Bodies.Count);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task EmptyProviderDiscoveryDoesNotPoisonMetadataRecovery(bool readTypes)
+    {
+        using var fixture = new RegistryRecoveryClient(12345);
+        int probes = 0;
+        fixture.SetTelnetLoader((service, providers) =>
+        {
+            probes++;
+            if (providers.Count == 0)
+                return Task.FromResult(DubboTelnetMetadataResult.Failure("no active provider"));
+            return Task.FromResult(DubboTelnetMetadataResult.Success(new[]
+            {
+                new DubboMethodMetadata
+                {
+                    ServiceName = service, Name = "echo", ReturnType = "java.lang.String",
+                    ParameterTypes = new[] { "java.lang.String" }
+                }
+            }));
+        });
+        fixture.Registry.SetFailure(ProviderRegistrySnapshotState.Empty);
+        DubboMetadataException error = await Assert.ThrowsAsync<DubboMetadataException>(async () =>
+        {
+            if (readTypes) await fixture.Client.GetServiceTypesMetadataAsync("demo.Service");
+            else await fixture.Client.GetServiceMethodsMetadataAsync("demo.Service");
+        });
+        Assert.Contains("no provider", error.Message);
+        Assert.DoesNotContain("Every reported provider release is below", error.Message);
+        Assert.Equal(0, probes);
+
+        fixture.Registry.SetProvider(12345);
+        var methods = await fixture.Client.GetServiceMethodsMetadataAsync("demo.Service");
+        Assert.Equal("echo", Assert.Single(methods).Name);
+        Assert.Equal(1, probes);
+    }
+
+    [Theory]
+    [InlineData((int)ProviderRegistrySnapshotState.Empty)]
+    [InlineData((int)ProviderRegistrySnapshotState.Unavailable)]
+    [InlineData((int)ProviderRegistrySnapshotState.PermissionDenied)]
+    [InlineData((int)ProviderRegistrySnapshotState.InvalidRequest)]
+    public async Task UnregisteredServicesDoNotRetainSnapshotWatermarks(int state)
+    {
+        using var fixture = new RegistryRecoveryClient(12345);
+        fixture.Registry.SetFailure((ProviderRegistrySnapshotState)state);
+        for (int i = 0; i < 64; i++)
+        {
+            var invocation = new DubboInvocation($"missing.Service{i}", "echo",
+                new[] { "java.lang.String" }, new object[] { "hello" });
+            Assert.False((await fixture.Client.QueryAsync(invocation)).QuerySuccess);
+        }
+        Assert.Empty(fixture.SnapshotApplications);
+    }
+
+    [Fact]
+    public async Task SnapshotWatermarksAreReleasedOnSuccessFailureAndDisposal()
+    {
+        await using var server = await Server.StartAsync();
+        using var fixture = new RegistryRecoveryClient(server.Port);
+        await AssertSuccessfulCallAsync(fixture.Client);
+        Assert.Empty(fixture.SnapshotApplications);
+
+        RegistryRead failing = fixture.Registry.PauseNextRead();
+        Task refresh = fixture.Client.ReflushProviderAsync("demo.Service");
+        await failing.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(1, fixture.SnapshotApplications.Count);
+        failing.Fail(new InvalidOperationException("injected registry failure"));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => refresh);
+        Assert.Empty(fixture.SnapshotApplications);
+
+        RegistryRead pending = fixture.Registry.PauseNextRead();
+        refresh = fixture.Client.ReflushProviderAsync("demo.Service");
+        await pending.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        fixture.Dispose();
+        Assert.Empty(fixture.SnapshotApplications);
+        pending.Complete();
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => refresh);
+        Assert.Empty(fixture.SnapshotApplications);
+    }
+
+    [Fact]
+    public async Task CancelledDiscoveryReleasesItsSnapshotWatermark()
+    {
+        using var fixture = new RegistryRecoveryClient(12345);
+        RegistryRead pending = fixture.Registry.PauseNextRead();
+        using var cancellation = new CancellationTokenSource();
+        Task<DubboRequestResult> query = fixture.Client.QueryAsync(BinaryTripleTransportTest.Invocation, cancellation.Token);
+        await pending.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(1, fixture.SnapshotApplications.Count);
+        cancellation.Cancel();
+        try
+        {
+            DubboRequestResult result = await query.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.False(result.QuerySuccess);
+            Assert.Contains("canceled by caller", result.ErrorMeaasge);
+            Assert.Empty(fixture.SnapshotApplications);
+        }
+        finally
+        {
+            pending.Complete();
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RepeatedlySupersededDiscoveryHasABoundedQueryBudget(bool emptyDriver)
+    {
+        await using var server = await Server.StartAsync();
+        using var fixture = new RegistryRecoveryClient(server.Port);
+        if (emptyDriver)
+        {
+            await AssertSuccessfulCallAsync(fixture.Client);
+            fixture.Registry.SetFailure(ProviderRegistrySnapshotState.Empty);
+            await fixture.Client.ReflushProviderAsync("demo.Service");
+        }
+        fixture.Registry.SetProvider(server.Port);
+        // Keep an overlapping application alive. Pin its watermark ahead of all new reads
+        // to deterministically model a notification winning every discovery/application race.
+        var context = new DeferredSynchronizationContext();
+        RegistryRead pending = fixture.Registry.PauseNextRead();
+        Task refresh = context.Invoke(() => fixture.Client.ReflushProviderAsync("demo.Service"));
+        await pending.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        pending.Complete();
+        await context.Posted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        object application = fixture.SnapshotApplications["demo.Service"]!;
+        application.GetType().GetField("LatestSequence", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .SetValue(application, long.MaxValue);
+        fixture.Registry.AsyncReads = true;
+        int before = fixture.Registry.Reads;
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        try
+        {
+            DubboRequestResult result = await fixture.Client.QueryAsync(
+                BinaryTripleTransportTest.Invocation, cancellation.Token);
+            Assert.False(result.QuerySuccess);
+            Assert.Contains("after 3 attempts", result.ErrorMeaasge);
+            Assert.Equal(3, fixture.Registry.Reads - before);
+            Assert.Equal(emptyDriver ? 1 : 0, server.Bodies.Count);
+        }
+        finally
+        {
+            context.Resume();
+            await refresh.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+        Assert.Empty(fixture.SnapshotApplications);
+        await AssertSuccessfulCallAsync(fixture.Client);
     }
 
     private static async Task AssertSuccessfulCallAsync(DubboClient client)
@@ -254,6 +408,19 @@ public partial class BinaryTripleHttp2Test
             }, new ProviderRegistryRetryPolicy(delayAsync: _ => Task.CompletedTask, nextJitter: () => 0.5)));
         }
 
+        internal IDictionary SnapshotApplications => (IDictionary)typeof(DubboClient)
+            .GetField("_providerSnapshotSequences", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .GetValue(Client)!;
+
+        internal void SetTelnetLoader(Func<string, IReadOnlyList<DubboServiceEndPointInfo>,
+            Task<DubboTelnetMetadataResult>> loader)
+        {
+            object manager = typeof(DubboClient).GetField("_metadataManager",
+                BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(Client)!;
+            typeof(DubboMetadataManager).GetField("_telnetMetadataLoader",
+                BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(manager, loader);
+        }
+
         internal async Task WaitForRefreshAsync() =>
             await _refreshes.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
 
@@ -279,6 +446,7 @@ public partial class BinaryTripleHttp2Test
         private RegistryRead? _nextRead;
         private int _reads;
         internal int Reads => Volatile.Read(ref _reads);
+        internal bool AsyncReads { get; set; }
 
         internal void SetProvider(int port) => _snapshot = new ProviderRegistrySnapshot("demo.Service",
             new[] { DubboServiceEndPointInfo.GetDubboServiceEndPointInfo(new Uri(
@@ -296,15 +464,19 @@ public partial class BinaryTripleHttp2Test
             return read;
         }
 
-        public Task<ProviderRegistrySnapshot> GetSnapshotAsync(string serviceName,
+        public async Task<ProviderRegistrySnapshot> GetSnapshotAsync(string serviceName,
             Func<ProviderRegistryChange, Task> onChanged)
         {
             Interlocked.Increment(ref _reads);
             _onChanged = onChanged;
             RegistryRead? read = Interlocked.Exchange(ref _nextRead, null);
-            if (read == null) return Task.FromResult(_snapshot);
+            if (read == null)
+            {
+                if (AsyncReads) await Task.Yield();
+                return _snapshot;
+            }
             read.Started.TrySetResult();
-            return read.Result;
+            return await read.Result.ConfigureAwait(false);
         }
 
         internal Task NotifyAsync() => _onChanged(new ProviderRegistryChange("demo.Service"));
