@@ -25,6 +25,8 @@ ZooKeeper 与 Nacos 的事件都被转换为服务级快照失效通知。发现
 
 `Available` 快照更新 Driver；确认 `Empty` 时清空已有 Driver 候选并刷新缓存元数据；`Unavailable` 等失败状态只记录，不清空候选。ZooKeeper 断线或会话过期仍由原连接 watcher 处理；会话恢复后按服务重新读取并安装 watches。
 
+发现层为每次完成的快照分配本地序号，与后端 revision 分开；客户端按序应用，避免较晚恢复执行的旧调用覆盖新端点。恢复重载同一时刻只允许一个任务执行，刷新抛异常时也会释放标志，使下一次恢复信号能够重试。
+
 ## 订阅与连接生命周期
 
 Nacos Naming 订阅由 `NacosProviderRegistry` 持有；适配器释放时只移除自身订阅。发现组件释放后，在途读取即使完成也不会发布端点。元数据 Manager 的 Nacos Config 订阅独立管理。ZooKeeper 的共享 watch adapter 路由服务目录事件；释放时停止投递变化通知，连接状态事件仍转交原连接 watcher。

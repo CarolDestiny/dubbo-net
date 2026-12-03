@@ -73,13 +73,15 @@ namespace DubboNet.Registry
             IReadOnlyList<DubboServiceEndPointInfo> endPoints,
             ProviderRegistrySnapshotState state,
             string errorInfo = null,
-            long? revision = null)
+            long? revision = null,
+            long discoverySequence = 0)
         {
             ServiceName = serviceName;
             EndPoints = endPoints ?? Array.Empty<DubboServiceEndPointInfo>();
             State = state;
             ErrorInfo = errorInfo;
             Revision = revision;
+            DiscoverySequence = discoverySequence;
         }
 
         internal string ServiceName { get; }
@@ -87,6 +89,8 @@ namespace DubboNet.Registry
         internal ProviderRegistrySnapshotState State { get; }
         internal string ErrorInfo { get; }
         internal long? Revision { get; }
+        // Assigned by discovery, independently of backend revisions, before consumers resume.
+        internal long DiscoverySequence { get; }
 
         // Empty is a valid registry answer: the service is known, but no
         // provider is currently registered. Only an unavailable backend is

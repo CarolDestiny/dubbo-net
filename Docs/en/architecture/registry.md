@@ -25,6 +25,8 @@ ZooKeeper and Nacos events are converted to service-level snapshot invalidations
 
 An `Available` snapshot updates the driver; a confirmed `Empty` snapshot clears existing candidates and refreshes cached metadata; `Unavailable` and other failures are logged without clearing candidates. ZooKeeper connection loss and session expiration remain handled by the existing connection watcher; after recovery, services are reread and watches reinstalled.
 
+Discovery assigns a local sequence to each completed snapshot, independently of backend revisions. The client applies snapshots in that order so a delayed caller cannot overwrite newer endpoints. The recovery reload admits one task at a time and releases that guard even if a refresh throws, allowing the next recovery signal to retry.
+
 ## Subscription and connection lifetime
 
 `NacosProviderRegistry` owns its Naming subscriptions and removes only those subscriptions when disposed. An in-flight read may finish after discovery disposal, but its endpoints are rejected rather than published. The metadata manager independently owns its Nacos Config subscriptions. The shared ZooKeeper adapter routes provider-directory events and stops dispatch after disposal; connection state events are forwarded to the existing connection watcher.

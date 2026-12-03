@@ -239,7 +239,9 @@ namespace DubboNet.Clients
 
         private readonly ProviderDiscovery _providerDiscovery;
 
-        private volatile bool _isInReLoadDubboDriverCollectionTask = false;
+        private int _isInReLoadDubboDriverCollectionTask;
+        private readonly Dictionary<string, long> _providerSnapshotSequences =
+            new Dictionary<string, long>(StringComparer.Ordinal);
 
         internal bool IsDisposed => Volatile.Read(ref _disposeStarted) != 0;
         private int _disposeStarted;
@@ -926,6 +928,10 @@ namespace DubboNet.Clients
             {
                 ProviderRegistrySnapshot providerSnapshot = await DiscoverProvidersAsync(nowServiceName)
                     .WaitAsync(cancellationToken).ConfigureAwait(false);
+                cancellationToken.ThrowIfCancellationRequested();
+                if (!TryApplyProviderSnapshot(nowServiceName, providerSnapshot, out _))
+                    return await QueryInternalAsync(funcEndPoint, req, invocation, cancellationToken)
+                        .ConfigureAwait(false);
                 if (providerSnapshot.State != ProviderRegistrySnapshotState.Available)
                 {
                     string errorInfo = providerSnapshot.ErrorInfo
@@ -941,10 +947,6 @@ namespace DubboNet.Clients
                 }
                 else
                 {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    _dubboDriverCollection.AddDubboServiceDriver(
-                        nowServiceName,
-                        new List<DubboServiceEndPointInfo>(providerSnapshot.EndPoints));
                     return await QueryInternalAsync(funcEndPoint, req, invocation, cancellationToken)
                         .ConfigureAwait(false);
                 }
@@ -955,6 +957,10 @@ namespace DubboNet.Clients
                 //实际上是有watch会自动更新，这里主动更新一次可以兼容watch异常的情况（这里会触发同一个路径注册2个watch，不过重复的watch只会触发一次）
                 ProviderRegistrySnapshot providerSnapshot = await DiscoverProvidersAsync(nowServiceName)
                     .WaitAsync(cancellationToken).ConfigureAwait(false);
+                cancellationToken.ThrowIfCancellationRequested();
+                if (!TryApplyProviderSnapshot(nowServiceName, providerSnapshot, out _))
+                    return await QueryInternalAsync(funcEndPoint, req, invocation, cancellationToken)
+                        .ConfigureAwait(false);
                 string tempErrorMes = null;
                 if (providerSnapshot.State != ProviderRegistrySnapshotState.Available)
                 {
@@ -964,10 +970,6 @@ namespace DubboNet.Clients
                 }
                 else if (providerSnapshot.EndPoints.Count > 0)
                 {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    _dubboDriverCollection.AddDubboServiceDriver(
-                        nowServiceName,
-                        new List<DubboServiceEndPointInfo>(providerSnapshot.EndPoints));
                     return await QueryInternalAsync(funcEndPoint, req, invocation, cancellationToken)
                         .ConfigureAwait(false);
                 }
@@ -1184,13 +1186,17 @@ namespace DubboNet.Clients
         /// <returns></returns>
         internal async Task ReLoadDubboDriverCollection()
         {
-            if (_isInReLoadDubboDriverCollectionTask) return;
-            _isInReLoadDubboDriverCollectionTask = true;
-            foreach (DubboServiceDriver dubboServiceDriverItem in _dubboDriverCollection)
+            if (Interlocked.CompareExchange(ref _isInReLoadDubboDriverCollectionTask, 1, 0) != 0)
+                return;
+            try
             {
-                await ReflushProviderAsync(dubboServiceDriverItem.ServiceName);
+                foreach (DubboServiceDriver dubboServiceDriverItem in _dubboDriverCollection)
+                    await ReflushProviderAsync(dubboServiceDriverItem.ServiceName).ConfigureAwait(false);
             }
-            _isInReLoadDubboDriverCollectionTask = false;
+            finally
+            {
+                Volatile.Write(ref _isInReLoadDubboDriverCollectionTask, 0);
+            }
         }
 
         /// <summary>
@@ -1202,33 +1208,40 @@ namespace DubboNet.Clients
         internal async Task<bool> ReflushProviderAsync(string serviceName)
         {
             ProviderRegistrySnapshot providerSnapshot = await DiscoverProvidersAsync(serviceName);
-            if (providerSnapshot.State == ProviderRegistrySnapshotState.Empty)
-            {
-                bool hasDriver = _dubboDriverCollection.HasServiceDriver(serviceName);
-                bool changed = hasDriver
-                    ? _dubboDriverCollection.AddDubboServiceDriver(
-                        serviceName,
-                        new List<DubboServiceEndPointInfo>())
-                    : false;
-                if (hasDriver)
-                {
-                    await _metadataManager.RefreshCachedServiceAsync(serviceName)
-                        .ConfigureAwait(false);
-                }
-                return changed;
-            }
-            if (providerSnapshot.State != ProviderRegistrySnapshotState.Available)
+            if (!TryApplyProviderSnapshot(serviceName, providerSnapshot, out bool changed))
+                return false;
+            if (!providerSnapshot.IsUsable)
             {
                 MyLogger.LogError(
                     $"[ReflushProviderByPathAsync] fail by {serviceName} : {providerSnapshot.ErrorInfo}");
                 return false;
             }
+            if (_dubboDriverCollection.HasServiceDriver(serviceName))
+                await _metadataManager.RefreshCachedServiceAsync(serviceName).ConfigureAwait(false);
+            return changed;
+        }
 
-            bool providerChanged = _dubboDriverCollection.AddDubboServiceDriver(
-                serviceName,
-                new List<DubboServiceEndPointInfo>(providerSnapshot.EndPoints));
-            await _metadataManager.RefreshCachedServiceAsync(serviceName).ConfigureAwait(false);
-            return providerChanged;
+        private bool TryApplyProviderSnapshot(
+            string serviceName, ProviderRegistrySnapshot snapshot, out bool changed)
+        {
+            // Completion order belongs to discovery; scheduling a caller's continuation
+            // must not let an older result replace endpoints installed by a notification.
+            lock (_providerSnapshotSequences)
+            {
+                changed = false;
+                if (_providerSnapshotSequences.TryGetValue(serviceName, out long latest)
+                    && snapshot.DiscoverySequence < latest)
+                    return false;
+                _providerSnapshotSequences[serviceName] = snapshot.DiscoverySequence;
+                if (snapshot.State == ProviderRegistrySnapshotState.Available)
+                    changed = _dubboDriverCollection.AddDubboServiceDriver(
+                        serviceName, new List<DubboServiceEndPointInfo>(snapshot.EndPoints));
+                else if (snapshot.State == ProviderRegistrySnapshotState.Empty
+                    && _dubboDriverCollection.HasServiceDriver(serviceName))
+                    changed = _dubboDriverCollection.AddDubboServiceDriver(
+                        serviceName, new List<DubboServiceEndPointInfo>());
+                return true;
+            }
         }
 
         private Task<ProviderRegistrySnapshot> DiscoverProvidersAsync(string serviceName)

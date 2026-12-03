@@ -53,6 +53,7 @@ namespace DubboNet.Registry
         private readonly ConcurrentDictionary<string, Lazy<Task<ProviderRegistrySnapshot>>> _inFlight =
             new ConcurrentDictionary<string, Lazy<Task<ProviderRegistrySnapshot>>>(StringComparer.Ordinal);
         private int _disposed;
+        private long _snapshotSequence;
 
         internal ProviderDiscovery(
             MyZookeeper zookeeper,
@@ -222,11 +223,15 @@ namespace DubboNet.Registry
                 if (snapshot == null || !snapshot.IsRetryable
                     || attempt == _retryPolicy.MaxAttempts)
                 {
-                    return snapshot ?? new ProviderRegistrySnapshot(
+                    snapshot = snapshot ?? new ProviderRegistrySnapshot(
                         serviceName,
                         Array.Empty<DubboServiceEndPointInfo>(),
                         ProviderRegistrySnapshotState.Unavailable,
                         "Provider registry returned no snapshot.");
+                    return new ProviderRegistrySnapshot(
+                        snapshot.ServiceName, snapshot.EndPoints, snapshot.State,
+                        snapshot.ErrorInfo, snapshot.Revision,
+                        Interlocked.Increment(ref _snapshotSequence));
                 }
 
                 await _retryPolicy.DelayBeforeRetryAsync(attempt).ConfigureAwait(false);

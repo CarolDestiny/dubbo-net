@@ -19,6 +19,7 @@ using DubboNet.Clients.RegistryClient;
 using DubboNet.Registry;
 using DubboNet.Testing;
 using org.apache.zookeeper;
+using System.Threading.Channels;
 using Xunit;
 
 namespace DubboNetEndToEndTests;
@@ -45,6 +46,102 @@ public sealed class ZooKeeperProviderDiscoveryEndToEndTests
             && endpoint.Interface == EndToEndTestCatalog.EchoService
             && endpoint.Version == "1.0.0"
             && endpoint.Group == $"dubbonet-{version}");
+    }
+
+    [EndToEndTheory]
+    [InlineData(20880, 20881)]
+    public async Task Real_watches_follow_missing_service_creation_empty_providers_and_recreation(
+        int initialPort, int replacementPort)
+    {
+        const string service = "com.example.RegistryRecovery";
+        string root = "/dubbonet-discovery-" + Guid.NewGuid().ToString("N");
+        string servicePath = root + "/" + service;
+        string providersPath = servicePath + "/providers";
+        await using var zookeeper = new MyZookeeper(
+            EndToEndTestCatalog.GetRegistryAddress(EndToEndTestCatalog.ZooKeeper));
+        // Providers mutate the registry through a separate session from the consumer.
+        await using var publisher = new MyZookeeper(
+            EndToEndTestCatalog.GetRegistryAddress(EndToEndTestCatalog.ZooKeeper));
+        Assert.True(await publisher.ConnectZooKeeperAsync());
+        ZooKeeper writer = publisher.zooKeeper;
+        var createdPaths = new List<string>();
+        var changes = Channel.CreateUnbounded<ProviderRegistrySnapshot>();
+
+        async Task CreateAsync(string path)
+        {
+            await writer.createAsync(path, Array.Empty<byte>(), ZooDefs.Ids.OPEN_ACL_UNSAFE,
+                CreateMode.PERSISTENT);
+            createdPaths.Add(path);
+        }
+
+        string ProviderPath(int port) => providersPath + "/" + Uri.EscapeDataString(
+            $"dubbo://127.0.0.1:{port}/{service}?application=registry-recovery");
+
+        try
+        {
+            await CreateAsync(root);
+            ProviderDiscovery? discovery = null;
+            discovery = new ProviderDiscovery(zookeeper, null!, root + "/", new PassiveWatcher(),
+                async name =>
+                {
+                    try
+                    {
+                        changes.Writer.TryWrite(await discovery!.GetProviderEndPointsAsync(name));
+                    }
+                    catch (Exception error)
+                    {
+                        changes.Writer.TryComplete(error);
+                        throw;
+                    }
+                }, () => { });
+            using (discovery)
+            {
+                Assert.Equal(ProviderRegistrySnapshotState.Empty,
+                    (await discovery.GetProviderEndPointsAsync(service)).State);
+                await CreateAsync(servicePath);
+                await CreateAsync(providersPath);
+                await CreateAsync(ProviderPath(initialPort));
+                ProviderRegistrySnapshot initial = await NextSnapshotAsync(changes.Reader,
+                    ProviderRegistrySnapshotState.Available);
+                Assert.Equal(initialPort, Assert.Single(initial.EndPoints).EndPoint.Port);
+
+                await writer.deleteAsync(ProviderPath(initialPort));
+                ProviderRegistrySnapshot empty = await NextSnapshotAsync(changes.Reader,
+                    ProviderRegistrySnapshotState.Empty);
+                Assert.Empty(empty.EndPoints);
+
+                await writer.deleteAsync(providersPath);
+                await NextSnapshotAsync(changes.Reader, ProviderRegistrySnapshotState.Empty);
+                await writer.deleteAsync(servicePath);
+                await CreateAsync(servicePath);
+                await CreateAsync(providersPath);
+                await CreateAsync(ProviderPath(replacementPort));
+                ProviderRegistrySnapshot restored = await NextSnapshotAsync(changes.Reader,
+                    ProviderRegistrySnapshotState.Available);
+                Assert.Equal(replacementPort, Assert.Single(restored.EndPoints).EndPoint.Port);
+            }
+        }
+        finally
+        {
+            // This test owns only its unique subtree; never modify provider fixtures.
+            foreach (string path in createdPaths.AsEnumerable().Reverse().Distinct())
+            {
+                try { await writer.deleteAsync(path); }
+                catch (KeeperException.NoNodeException) { }
+            }
+        }
+    }
+
+    private static async Task<ProviderRegistrySnapshot> NextSnapshotAsync(
+        ChannelReader<ProviderRegistrySnapshot> changes, ProviderRegistrySnapshotState state)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        while (true)
+        {
+            ProviderRegistrySnapshot snapshot = await changes.ReadAsync(timeout.Token);
+            if (snapshot.State == state) return snapshot;
+            Assert.True(snapshot.IsUsable, snapshot.ErrorInfo);
+        }
     }
 
     private sealed class PassiveWatcher : Watcher

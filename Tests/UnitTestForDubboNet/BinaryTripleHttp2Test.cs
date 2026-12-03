@@ -38,7 +38,7 @@ namespace UnitTestForDubboNet;
 public sealed class BinaryTripleHttp2Collection { }
 
 [Collection("Binary Triple HTTP/2 runtime")]
-public class BinaryTripleHttp2Test
+public partial class BinaryTripleHttp2Test
 {
     public static IEnumerable<object[]> ParameterModes() =>
         Enum.GetValues<DubboClient.LoadBalanceMode>().SelectMany(mode =>

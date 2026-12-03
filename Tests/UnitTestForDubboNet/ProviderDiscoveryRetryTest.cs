@@ -147,6 +147,23 @@ public sealed class ProviderDiscoveryRetryTest
         Assert.Equal(1, adapter.Calls);
     }
 
+    [Fact]
+    public async Task DiscoveryOrdersResultsWithoutChangingBackendRevisions()
+    {
+        var adapter = new ScriptedAdapter(attempt => new ProviderRegistrySnapshot(
+            ServiceName, Array.Empty<DubboServiceEndPointInfo>(),
+            ProviderRegistrySnapshotState.Empty, revision: attempt == 1 ? 900 : 1));
+        using var discovery = ProviderDiscovery.ForAdapter(adapter, _ => Task.CompletedTask);
+
+        ProviderRegistrySnapshot first = await discovery.GetProviderEndPointsAsync(ServiceName);
+        ProviderRegistrySnapshot second = await discovery.GetProviderEndPointsAsync(ServiceName);
+
+        Assert.Equal(900, first.Revision);
+        Assert.Equal(1, second.Revision);
+        Assert.True(first.DiscoverySequence > 0);
+        Assert.True(second.DiscoverySequence > first.DiscoverySequence);
+    }
+
     private static ProviderRegistrySnapshot Snapshot(
         ProviderRegistrySnapshotState state,
         string? errorInfo = null) =>
