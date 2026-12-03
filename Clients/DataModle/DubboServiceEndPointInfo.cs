@@ -92,6 +92,37 @@ namespace DubboNet.Clients.DataModle
         /// <summary>负载均衡权重，默认值为 100。EN: Load-balancing weight; defaults to 100.</summary>
         public int Weight { get; set; } = 100;
 
+        // Compare provider configuration only; actuator and dispatch counters are runtime state.
+        internal bool HasSameProviderConfiguration(DubboServiceEndPointInfo other) =>
+            other != null
+            && Equals(EndPoint, other.EndPoint)
+            && Equals(Scheme, other.Scheme)
+            && Equals(RegistryUrl, other.RegistryUrl)
+            && Equals(Anyhost, other.Anyhost)
+            && Equals(Application, other.Application)
+            && Equals(BeanName, other.BeanName)
+            && Equals(Deprecated, other.Deprecated)
+            && Equals(Disabled, other.Disabled)
+            && Equals(Dubbo, other.Dubbo)
+            && Equals(Dynamic, other.Dynamic)
+            && Equals(Generic, other.Generic)
+            && Equals(Interface, other.Interface)
+            && Equals(Loadbalance, other.Loadbalance)
+            && Equals(Pid, other.Pid)
+            && Equals(Methods, other.Methods)
+            && Equals(Register, other.Register)
+            && Equals(Revision, other.Revision)
+            && Equals(Side, other.Side)
+            && Equals(Threads, other.Threads)
+            && Equals(Release, other.Release)
+            && Equals(Version, other.Version)
+            && Equals(Group, other.Group)
+            && Equals(PreferSerialization, other.PreferSerialization)
+            && Equals(Serialization, other.Serialization)
+            && Equals(Timeout, other.Timeout)
+            && Equals(Timestamp, other.Timestamp)
+            && Equals(Weight, other.Weight);
+
         // Registry snapshots may be reused by their publisher. Never let later mutation change
         // dictionary keys or invalidate the cached weight prefix sums behind the selector's back.
         internal DubboServiceEndPointInfo RoutingSnapshot()

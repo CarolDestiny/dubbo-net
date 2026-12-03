@@ -28,6 +28,7 @@ namespace DubboNet.Registry
         private readonly Func<double> _nextJitter;
         private readonly TimeSpan _baseDelay;
         private readonly TimeSpan _maxDelay;
+        private readonly double _jitterRatio;
 
         internal static ProviderRegistryRetryPolicy Default => new ProviderRegistryRetryPolicy();
 
@@ -36,7 +37,8 @@ namespace DubboNet.Registry
             TimeSpan? baseDelay = null,
             TimeSpan? maxDelay = null,
             Func<TimeSpan, Task> delayAsync = null,
-            Func<double> nextJitter = null)
+            Func<double> nextJitter = null,
+            double jitterRatio = 0.2)
         {
             if (maxAttempts <= 0)
                 throw new ArgumentOutOfRangeException(nameof(maxAttempts));
@@ -48,6 +50,10 @@ namespace DubboNet.Registry
             if (_maxDelay < TimeSpan.Zero)
                 throw new ArgumentOutOfRangeException(nameof(maxDelay));
 
+            if (double.IsNaN(jitterRatio) || double.IsInfinity(jitterRatio)
+                || jitterRatio < 0d || jitterRatio > 1d)
+                throw new ArgumentOutOfRangeException(nameof(jitterRatio));
+            _jitterRatio = jitterRatio;
             MaxAttempts = maxAttempts;
             _delayAsync = delayAsync ?? Task.Delay;
             _nextJitter = nextJitter ?? NextRandomJitter;
@@ -88,8 +94,8 @@ namespace DubboNet.Registry
                 jitter = 0.5;
             jitter = Math.Max(0d, Math.Min(1d, jitter));
 
-            // ±20% jitter, centered at the deterministic exponential delay.
-            double adjusted = exponential * (0.8d + (jitter * 0.4d));
+            // Configurable symmetric jitter around the capped exponential delay.
+            double adjusted = exponential * (1d - _jitterRatio + jitter * 2d * _jitterRatio);
             if (adjusted <= 0d)
                 return TimeSpan.Zero;
             if (adjusted >= TimeSpan.MaxValue.TotalMilliseconds)

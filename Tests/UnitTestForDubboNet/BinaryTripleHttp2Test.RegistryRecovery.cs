@@ -123,22 +123,17 @@ public partial class BinaryTripleHttp2Test
         await using var newProvider = await Server.StartAsync();
         using var fixture = new RegistryRecoveryClient(oldProvider.Port);
         await AssertSuccessfulCallAsync(fixture.Client);
+        using var application = fixture.BeginApplication("demo.Service");
         if (staleEmpty) fixture.Registry.SetFailure(ProviderRegistrySnapshotState.Empty);
-        RegistryRead pending = fixture.Registry.PauseNextRead();
-        var caller = new DeferredSynchronizationContext();
-        Task refresh = caller.Invoke(() => fixture.Client.ReflushProviderAsync("demo.Service"));
-        await pending.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
-
+        ProviderRegistrySnapshot oldSnapshot = await fixture.DiscoverAsync("demo.Service");
         fixture.Registry.SetProvider(newProvider.Port);
         await fixture.Registry.NotifyAsync();
-        pending.Complete();
-        // Model a busy caller: its old discovery result resumes after the watch refresh.
-        // If this path no longer captures a context, it may finish before the watch instead.
-        await Task.WhenAny(refresh, caller.Posted.Task).WaitAsync(TimeSpan.FromSeconds(5));
         await fixture.WaitForRefreshAsync();
+        // Model a continuation resuming after a newer snapshot has been applied, independent
+        // of SynchronizationContext capture. Retain the real application's lifetime throughout.
+        Assert.False(application.Apply(oldSnapshot));
         Assert.Equal(1, fixture.SnapshotApplications.Count);
-        caller.Resume();
-        await refresh.WaitAsync(TimeSpan.FromSeconds(5));
+        application.Dispose();
         Assert.Empty(fixture.SnapshotApplications);
 
         int registryReads = fixture.Registry.Reads;
@@ -158,7 +153,8 @@ public partial class BinaryTripleHttp2Test
         Task recovery = fixture.Client.ReLoadDubboDriverCollection();
         await pending.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
         pending.Fail(new InvalidOperationException("injected registry failure"));
-        await Assert.ThrowsAsync<InvalidOperationException>(() => recovery);
+        await recovery.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Empty(fixture.SnapshotApplications);
 
         fixture.Registry.SetFailure(ProviderRegistrySnapshotState.Empty);
         await fixture.Client.ReLoadDubboDriverCollection().WaitAsync(TimeSpan.FromSeconds(5));
@@ -305,17 +301,10 @@ public partial class BinaryTripleHttp2Test
             await fixture.Client.ReflushProviderAsync("demo.Service");
         }
         fixture.Registry.SetProvider(server.Port);
-        // Keep an overlapping application alive. Pin its watermark ahead of all new reads
-        // to deterministically model a notification winning every discovery/application race.
-        var context = new DeferredSynchronizationContext();
-        RegistryRead pending = fixture.Registry.PauseNextRead();
-        Task refresh = context.Invoke(() => fixture.Client.ReflushProviderAsync("demo.Service"));
-        await pending.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
-        pending.Complete();
-        await context.Posted.Task.WaitAsync(TimeSpan.FromSeconds(5));
-        object application = fixture.SnapshotApplications["demo.Service"]!;
-        application.GetType().GetField("LatestSequence", BindingFlags.Instance | BindingFlags.NonPublic)!
-            .SetValue(application, long.MaxValue);
+        // Pin the live application watermark ahead of every new read to model a
+        // notification winning each race, without relying on thread scheduling.
+        using var application = fixture.BeginApplication("demo.Service");
+        application.SetWatermark(long.MaxValue);
         fixture.Registry.AsyncReads = true;
         int before = fixture.Registry.Reads;
         using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(5));
@@ -330,8 +319,7 @@ public partial class BinaryTripleHttp2Test
         }
         finally
         {
-            context.Resume();
-            await refresh.WaitAsync(TimeSpan.FromSeconds(5));
+            application.Dispose();
         }
         Assert.Empty(fixture.SnapshotApplications);
         await AssertSuccessfulCallAsync(fixture.Client);
@@ -345,30 +333,30 @@ public partial class BinaryTripleHttp2Test
         Assert.Equal("ok", result.ResultModle);
     }
 
-    private sealed class DeferredSynchronizationContext : SynchronizationContext
+    private sealed class SnapshotApplication : IDisposable
     {
-        private readonly Channel<(SendOrPostCallback Callback, object? State)> _callbacks =
-            Channel.CreateUnbounded<(SendOrPostCallback, object?)>();
-        internal TaskCompletionSource Posted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
-
-        public override void Post(SendOrPostCallback callback, object? state)
+        private readonly RegistryRecoveryClient _fixture;
+        private readonly string _service;
+        internal object State { get; }
+        private bool _disposed;
+        internal SnapshotApplication(RegistryRecoveryClient fixture, string service)
         {
-            _callbacks.Writer.TryWrite((callback, state));
-            Posted.TrySetResult();
+            _fixture = fixture;
+            _service = service;
+            State = typeof(DubboClient).GetMethod("BeginProviderSnapshotApplication",
+                BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(fixture.Client, new object[] { service })!;
         }
-
-        internal Task Invoke(Func<Task> action)
+        internal bool Apply(ProviderRegistrySnapshot snapshot) => (bool)typeof(DubboClient)
+            .GetMethod("TryApplyProviderSnapshot", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .Invoke(_fixture.Client, new object[] { _service, snapshot, State, false })!;
+        internal void SetWatermark(long sequence) => State.GetType()
+            .GetField("LatestSequence", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(State, sequence);
+        public void Dispose()
         {
-            SynchronizationContext? previous = Current;
-            SetSynchronizationContext(this);
-            try { return action(); }
-            finally { SetSynchronizationContext(previous); }
-        }
-
-        internal void Resume()
-        {
-            while (_callbacks.Reader.TryRead(out var callback))
-                callback.Callback(callback.State);
+            if (_disposed) return;
+            _disposed = true;
+            typeof(DubboClient).GetMethod("EndProviderSnapshotApplication",
+                BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(_fixture.Client, new[] { _service, State });
         }
     }
 
@@ -406,6 +394,20 @@ public partial class BinaryTripleHttp2Test
                     throw;
                 }
             }, new ProviderRegistryRetryPolicy(delayAsync: _ => Task.CompletedTask, nextJitter: () => 0.5)));
+        }
+
+        internal SnapshotApplication BeginApplication(string service) => new(this, service);
+        internal Task<ProviderRegistrySnapshot> DiscoverAsync(string service) => ((ProviderDiscovery)
+            typeof(DubboClient).GetField("_providerDiscovery", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .GetValue(Client)!).GetProviderEndPointsAsync(service);
+        internal DubboDriverCollection Drivers => (DubboDriverCollection)typeof(DubboClient)
+            .GetField("_dubboDriverCollection", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(Client)!;
+        internal void SetMetadataExists(Func<string, Task<bool>> exists)
+        {
+            object manager = typeof(DubboClient).GetField("_metadataManager",
+                BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(Client)!;
+            typeof(DubboMetadataManager).GetField("_metadataExists",
+                BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(manager, exists);
         }
 
         internal IDictionary SnapshotApplications => (IDictionary)typeof(DubboClient)
@@ -447,10 +449,11 @@ public partial class BinaryTripleHttp2Test
         private int _reads;
         internal int Reads => Volatile.Read(ref _reads);
         internal bool AsyncReads { get; set; }
+        internal Func<string, Exception?>? ReadFailure { get; set; }
 
-        internal void SetProvider(int port) => _snapshot = new ProviderRegistrySnapshot("demo.Service",
+        internal void SetProvider(int port, string parameters = "") => _snapshot = new ProviderRegistrySnapshot("demo.Service",
             new[] { DubboServiceEndPointInfo.GetDubboServiceEndPointInfo(new Uri(
-                $"tri://127.0.0.1:{port}/demo.Service?group=demo&version=1.0.0&timeout=5000")) },
+                $"tri://127.0.0.1:{port}/demo.Service?group=demo&version=1.0.0&timeout=5000{parameters}")) },
             ProviderRegistrySnapshotState.Available);
 
         internal void SetFailure(ProviderRegistrySnapshotState state) =>
@@ -468,6 +471,7 @@ public partial class BinaryTripleHttp2Test
             Func<ProviderRegistryChange, Task> onChanged)
         {
             Interlocked.Increment(ref _reads);
+            if (ReadFailure?.Invoke(serviceName) is Exception error) throw error;
             _onChanged = onChanged;
             RegistryRead? read = Interlocked.Exchange(ref _nextRead, null);
             if (read == null)

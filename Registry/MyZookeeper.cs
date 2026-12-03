@@ -111,6 +111,8 @@ namespace DubboNet.Clients.RegistryClient
         /// </summary>
         public ZooKeeper zooKeeper => Volatile.Read(ref _zooKeeper);
         private MyWatcher defaultWatch;
+        // Default session events outlive one-shot node watches and are shared safely by consumers.
+        internal event Action<WatchedEvent> ConnectionStateChanged;
 
 
         /// <summary>
@@ -409,6 +411,13 @@ namespace DubboNet.Clients.RegistryClient
                 // 普通网络抖动由 ZooKeeper 自动恢复后，及时恢复本地连接状态。
                 innerLossConnectionFlag = false;
             }
+            Action<WatchedEvent> observers = ConnectionStateChanged;
+            if (observers != null)
+                foreach (Action<WatchedEvent> observer in observers.GetInvocationList())
+                {
+                    try { observer(@event); }
+                    catch (Exception error) { MyLogger.LogWarning($"[ZooKeeperConnectionObserver] {error.Message}"); }
+                }
         }
 
         private void ThrowIfDisposed()

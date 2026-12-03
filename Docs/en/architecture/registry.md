@@ -23,11 +23,32 @@ An empty snapshot, temporary unavailability, invalid requests, and authorization
 
 ZooKeeper and Nacos events are converted to service-level snapshot invalidations. Discovery rereads a complete snapshot after an event. If an event races the initial read, refresh is scheduled after the in-flight read completes so coalescing cannot swallow the invalidation. If a driver exists, discovery updates its candidates. If only cached metadata exists, the cache is refreshed. With neither, the notification does not create a new driver. Notifications do not replay business requests.
 
-An `Available` snapshot updates the driver; a confirmed `Empty` snapshot clears existing candidates and refreshes cached metadata; `Unavailable` and other failures are logged without clearing candidates. ZooKeeper connection loss and session expiration remain handled by the existing connection watcher; after recovery, services are reread and watches reinstalled.
+An `Available` snapshot updates the driver; unchanged endpoints do not reload cached metadata. Independent metadata-center subscriptions still refresh metadata-only changes; a confirmed `Empty` snapshot clears existing candidates and refreshes cached metadata; `Unavailable` and other failures are logged without clearing candidates. ZooKeeper connection loss and session expiration remain handled by the existing connection watcher; after recovery, services are reread and watches reinstalled.
 
-Discovery assigns a local sequence to each completed snapshot, independently of backend revisions. The client applies snapshots in that order so a delayed caller cannot overwrite newer endpoints. The shared watermark exists only while discovery/application operations overlap and is removed after the last caller finishes, including cancellation and failure. A business query makes at most three discovery attempts before reporting unstable discovery; it never applies an older snapshot to satisfy that budget. The recovery reload admits one task at a time and releases that guard even if a refresh throws, allowing the next recovery signal to retry.
+Discovery assigns a local sequence to each completed snapshot, independently of backend revisions. The client serializes comparison and driver updates per service, keeping driver creation/disposal outside the global application-state map lock. It applies snapshots in that order so a delayed caller cannot overwrite newer endpoints. The shared watermark exists only while discovery/application operations overlap and is removed after the last caller finishes, including cancellation and failure. A business query makes at most three discovery attempts before reporting unstable discovery; it never applies an older snapshot to satisfy that budget. The recovery reload admits one task at a time and releases that guard even if a refresh throws, allowing the next recovery signal to retry. One service refresh throwing is logged without stopping refreshes for the remaining services.
+
+For compatibility, `Empty` business-call results retain the existing error text (`GetSeviceProviderEndPoints fail` / `no provider`), even though discovery itself succeeded with zero providers.
 
 Metadata resolution requires a nonempty `Available` snapshot. An `Empty` result is a recoverable discovery failure, so a temporary absence of providers does not write a permanent negative Telnet cache entry or produce a misleading provider-version error.
+
+## Discovery retry configuration
+
+`DubboClientConf` exposes the snapshot retry policy for both registries:
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `ProviderDiscoveryMaxAttempts` | `3` | Complete snapshot attempts, including the initial read; set to `1` to disable retries. |
+| `ProviderDiscoveryBaseDelay` | `100 ms` | First retry's exponential delay. |
+| `ProviderDiscoveryMaxDelay` | `2 s` | Exponential delay cap **before** jitter. |
+| `ProviderDiscoveryJitterRatio` | `0.2` | Symmetric jitter; `0` disables it, valid range is `0..1`. |
+
+Only `Unavailable` snapshots retry. With defaults, the two retry delays are 80–120 ms and 160–240 ms. The capped delay can reach 2.4 s after jitter. Zero delays are allowed; negative delays, nonpositive attempts, and nonfinite or out-of-range jitter are rejected before acquiring registry connections.
+
+A query can perform up to three complete discoveries when newer snapshots keep winning application races. Each discovery has the configured attempt budget, so the default upper bound is nine snapshot attempts in that situation. These are separate from the SDK timeout of each operation; one snapshot can contain several SDK reads. Increasing the attempt count can multiply first-call latency. Binary Triple's existing whole-call deadline bounds the caller's wait, including discovery. Other calls remain subject to SDK timeouts. No service request is replayed by discovery retries.
+
+ZooKeeper reads use `retryTime: 0` so there is no second layer of `MyZookeeper` retries. Watch repair is a separate best-effort subscription operation: after an unavailable snapshot it tries one watched existence/children sequence, with no internal retries, while preserving the original failure result. If disconnected or repair also fails, the adapter retains the service mapping and retries invalidation on `SyncConnected`, subscribing to the shared client's default session events as well as node watcher events. Disposal removes only its own listener. It cannot guarantee installing a watch while ZooKeeper remains unreachable; the next discovery also reinstalls it.
+
+`ProviderRegistrySnapshot.Revision` is optional backend metadata, independent of the local sequence used for application ordering. Current ZooKeeper/Nacos adapters leave it unset: the narrow ZooKeeper children reader does not return an atomic children-list revision, and Naming supplies no equivalent revision here. Backends with a reliable revision can supply it without changing ordering semantics.
 
 ## Subscription and connection lifetime
 

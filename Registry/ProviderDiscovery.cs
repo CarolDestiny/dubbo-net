@@ -31,11 +31,16 @@ namespace DubboNet.Registry
     // Callable provider state remains exclusively owned by the service driver.
     internal sealed class ProviderDiscovery : IDisposable
     {
-        private sealed class ZooKeeperReader : IProviderZooKeeper
+        private sealed class ZooKeeperReader : IProviderZooKeeper, IProviderZooKeeperConnectionEvents
         {
             private readonly MyZookeeper _client;
             internal ZooKeeperReader(MyZookeeper client) => _client = client;
             public bool IsConnected => _client.IsConnected;
+            public event Action<WatchedEvent> ConnectionStateChanged
+            {
+                add { _client.ConnectionStateChanged += value; }
+                remove { _client.ConnectionStateChanged -= value; }
+            }
             public Task<org.apache.zookeeper.data.Stat> ExistsAsync(
                 string path,
                 int retryTime,

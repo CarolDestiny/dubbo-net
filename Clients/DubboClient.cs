@@ -120,6 +120,15 @@ namespace DubboNet.Clients
             /// EN: Registry location; when omitted, ZooKeeper uses <c>/dubbo/</c> and Nacos Naming uses <c>DEFAULT_GROUP</c>.
             /// </summary>
             public string DubboRootPath { get; set; } = null;
+            /// <summary>单次发现最多读取次数，含首次；默认 3。EN: Maximum reads per discovery, including the first; defaults to 3.</summary>
+            public int ProviderDiscoveryMaxAttempts { get; set; } = 3;
+            /// <summary>首次重试退避；默认 100 毫秒。EN: Initial retry backoff; defaults to 100 milliseconds.</summary>
+            public TimeSpan ProviderDiscoveryBaseDelay { get; set; } = TimeSpan.FromMilliseconds(100);
+            /// <summary>指数退避基准上限；抖动前默认 2 秒。EN: Exponential backoff cap before jitter; defaults to 2 seconds.</summary>
+            public TimeSpan ProviderDiscoveryMaxDelay { get; set; } = TimeSpan.FromSeconds(2);
+            /// <summary>退避抖动比例，范围 0 到 1；默认 ±20%。EN: Backoff jitter ratio, from 0 to 1; defaults to ±20%.</summary>
+            public double ProviderDiscoveryJitterRatio { get; set; } = 0.2;
+
             /// <summary>
             /// Dubbo 元数据中心地址；支持 ZooKeeper 与以 <c>nacos://</c> 开头的 Nacos 地址。未填写时复用服务注册中心连接。
             /// EN: Dubbo metadata-center address. ZooKeeper and <c>nacos://</c> Nacos addresses are supported; when omitted, the service registry is reused.
@@ -239,6 +248,7 @@ namespace DubboNet.Clients
 
         private readonly ProviderDiscovery _providerDiscovery;
 
+        private const int MaxDiscoveryAttempts = 3;
         private int _isInReLoadDubboDriverCollectionTask;
         // Only overlapping discovery/application operations need a shared watermark.
         private sealed class ProviderSnapshotApplication
@@ -399,6 +409,12 @@ namespace DubboNet.Clients
             _tripleWireMode = dubboClientConf.TripleWireMode;
             _tripleMaxMessageBytes = dubboClientConf.TripleMaxMessageBytes;
 
+            // Validate retry configuration before acquiring shared registry references.
+            var providerRetryPolicy = new ProviderRegistryRetryPolicy(
+                dubboClientConf.ProviderDiscoveryMaxAttempts,
+                dubboClientConf.ProviderDiscoveryBaseDelay,
+                dubboClientConf.ProviderDiscoveryMaxDelay,
+                jitterRatio: dubboClientConf.ProviderDiscoveryJitterRatio);
             if (_registryUsesNacos)
             {
                 _innerMyNacos = DubboClientMultiMyNacosStorage.GetMyNacos(registryCoonectString);
@@ -447,7 +463,7 @@ namespace DubboNet.Clients
                     if (InnerRegistryState == RegistryState.LostConnect
                         || InnerRegistryState == RegistryState.DisConnect)
                         _ = ReLoadDubboDriverCollection();
-                });
+                }, providerRetryPolicy);
             _dubboDriverCollection = new DubboDriverCollection(_retainDubboActuatorSuiteCollection, new DubboDriverCollection.DubboDriverCollectionConf()
             {
                 DefaultServiceName = DefaultServiceName,
@@ -938,12 +954,12 @@ namespace DubboNet.Clients
                 else if (availableDubboActuatorInfo.ResultType == AvailableDubboActuatorInfo.GetDubboActuatorSuiteResultType.NoDubboServiceDriver
                     || availableDubboActuatorInfo.ResultType == AvailableDubboActuatorInfo.GetDubboActuatorSuiteResultType.NoActuatorInService)
                 {
-                    if (discoveryAttempts++ >= 3)
+                    if (discoveryAttempts++ >= MaxDiscoveryAttempts)
                         return new DubboRequestResult
                         {
                             QuerySuccess = false,
                             ServiceElapsed = -1,
-                            ErrorMeaasge = $"Provider discovery did not stabilize for [{nowServiceName}] after 3 attempts."
+                            ErrorMeaasge = $"Provider discovery did not stabilize for [{nowServiceName}] after {MaxDiscoveryAttempts} attempts."
                         };
                     var discovery = await DiscoverAndApplyProvidersAsync(nowServiceName, cancellationToken)
                         .ConfigureAwait(false);
@@ -1169,8 +1185,17 @@ namespace DubboNet.Clients
                 return;
             try
             {
-                foreach (DubboServiceDriver dubboServiceDriverItem in _dubboDriverCollection)
-                    await ReflushProviderAsync(dubboServiceDriverItem.ServiceName).ConfigureAwait(false);
+                foreach (DubboServiceDriver driver in _dubboDriverCollection)
+                {
+                    try
+                    {
+                        await ReflushProviderAsync(driver.ServiceName).ConfigureAwait(false);
+                    }
+                    catch (Exception error) when (!IsDisposed)
+                    {
+                        MyLogger.LogError($"[ReLoadDubboDriverCollection] {driver.ServiceName}: {error}");
+                    }
+                }
             }
             finally
             {
@@ -1186,7 +1211,7 @@ namespace DubboNet.Clients
         /// <returns></returns>
         internal async Task<bool> ReflushProviderAsync(string serviceName)
         {
-            var discovery = await DiscoverAndApplyProvidersAsync(serviceName);
+            var discovery = await DiscoverAndApplyProvidersAsync(serviceName).ConfigureAwait(false);
             ProviderRegistrySnapshot providerSnapshot = discovery.Snapshot;
             if (!discovery.Applied)
                 return false;
@@ -1196,13 +1221,30 @@ namespace DubboNet.Clients
                     $"[ReflushProviderByPathAsync] fail by {serviceName} : {providerSnapshot.ErrorInfo}");
                 return false;
             }
-            if (_dubboDriverCollection.HasServiceDriver(serviceName))
+            if (discovery.Changed && _dubboDriverCollection.HasServiceDriver(serviceName))
                 await _metadataManager.RefreshCachedServiceAsync(serviceName).ConfigureAwait(false);
             return discovery.Changed;
         }
 
         private async Task<(ProviderRegistrySnapshot Snapshot, bool Applied, bool Changed)>
             DiscoverAndApplyProvidersAsync(string serviceName, CancellationToken cancellationToken = default)
+        {
+            ProviderSnapshotApplication application = BeginProviderSnapshotApplication(serviceName);
+            try
+            {
+                ProviderRegistrySnapshot snapshot = await DiscoverProvidersAsync(serviceName)
+                    .WaitAsync(cancellationToken).ConfigureAwait(false);
+                cancellationToken.ThrowIfCancellationRequested();
+                bool applied = TryApplyProviderSnapshot(serviceName, snapshot, application, out bool changed);
+                return (snapshot, applied, changed);
+            }
+            finally
+            {
+                EndProviderSnapshotApplication(serviceName, application);
+            }
+        }
+
+        private ProviderSnapshotApplication BeginProviderSnapshotApplication(string serviceName)
         {
             ProviderSnapshotApplication application;
             lock (_providerSnapshotSequences)
@@ -1215,23 +1257,16 @@ namespace DubboNet.Clients
                 }
                 application.Readers++;
             }
-            try
+            return application;
+        }
+
+        private void EndProviderSnapshotApplication(string serviceName, ProviderSnapshotApplication application)
+        {
+            lock (_providerSnapshotSequences)
             {
-                ProviderRegistrySnapshot snapshot = await DiscoverProvidersAsync(serviceName)
-                    .WaitAsync(cancellationToken);
-                cancellationToken.ThrowIfCancellationRequested();
-                bool applied = TryApplyProviderSnapshot(serviceName, snapshot, application, out bool changed);
-                return (snapshot, applied, changed);
-            }
-            finally
-            {
-                lock (_providerSnapshotSequences)
-                {
-                    // Retain the watermark until every overlapping caller has applied or abandoned
-                    // its result. After that no old result can arrive, even if the driver was evicted.
-                    if (--application.Readers == 0)
-                        _providerSnapshotSequences.Remove(serviceName);
-                }
+                // No older application can arrive once every overlapping caller is done.
+                if (--application.Readers == 0)
+                    _providerSnapshotSequences.Remove(serviceName);
             }
         }
 
@@ -1241,7 +1276,7 @@ namespace DubboNet.Clients
         {
             // Completion order belongs to discovery; scheduling a caller's continuation
             // must not let an older result replace endpoints installed by a notification.
-            lock (_providerSnapshotSequences)
+            lock (application)
             {
                 changed = false;
                 ThrowIfDisposed();

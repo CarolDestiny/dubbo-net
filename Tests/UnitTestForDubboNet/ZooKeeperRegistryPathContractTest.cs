@@ -168,7 +168,10 @@ namespace UnitTestForDubboNet
                 await discovery.GetProviderEndPointsAsync("com.foo.Service");
 
             Assert.Equal(ProviderRegistrySnapshotState.Unavailable, result.State);
-            Assert.Equal(3, zooKeeper.ChildrenReads);
+            // Three snapshot attempts plus one best-effort watch repair per failure.
+            Assert.Equal(6, zooKeeper.ChildrenReads);
+            // Each attempt confirms the provider node after null children, then repairs the watch.
+            Assert.Equal(6, zooKeeper.ExistenceWatchPaths.Count);
             Assert.NotEmpty(zooKeeper.ExistsRetryTimes);
             Assert.All(zooKeeper.ExistsRetryTimes, retryTime => Assert.Equal(0, retryTime));
             Assert.All(zooKeeper.ChildrenRetryTimes, retryTime => Assert.Equal(0, retryTime));

@@ -114,6 +114,13 @@ namespace DubboNet.Registry
         Task<IReadOnlyList<string>> GetChildrenAsync(string path, int retryTime, Watcher watcher);
     }
 
+    // Optional default-session notifications; node watchers alone cannot observe reconnection
+    // once all one-shot subscriptions have been consumed.
+    internal interface IProviderZooKeeperConnectionEvents
+    {
+        event Action<WatchedEvent> ConnectionStateChanged;
+    }
+
     internal interface IProviderChangeWatch
     {
         Task NotifyChangedAsync(string path);
@@ -134,6 +141,7 @@ namespace DubboNet.Registry
         private readonly object _syncRoot = new object();
         private readonly Dictionary<string, WatchRegistration> _watchers =
             new Dictionary<string, WatchRegistration>(StringComparer.Ordinal);
+        private readonly HashSet<string> _pendingWatchRecovery = new HashSet<string>(StringComparer.Ordinal);
         private bool _disposed;
 
         internal ZooKeeperProviderRegistry(
@@ -146,10 +154,17 @@ namespace DubboNet.Registry
             _rootPath = rootPath ?? throw new ArgumentNullException(nameof(rootPath));
             _connectionWatcher = connectionWatcher ?? throw new ArgumentNullException(nameof(connectionWatcher));
             _onRegistryRecovered = onRegistryRecovered ?? throw new ArgumentNullException(nameof(onRegistryRecovered));
+            if (_zookeeper is IProviderZooKeeperConnectionEvents connectionEvents)
+                connectionEvents.ConnectionStateChanged += OnDefaultConnectionEvent;
         }
 
         public override Task process(WatchedEvent @event)
         {
+            if (@event == null) return Task.CompletedTask;
+            lock (_syncRoot)
+            {
+                if (_disposed) return Task.CompletedTask;
+            }
             if (@event.getState() == Event.KeeperState.SyncConnected
                 && (@event.get_Type() == Event.EventType.NodeChildrenChanged
                     || @event.get_Type() == Event.EventType.NodeDeleted
@@ -157,7 +172,47 @@ namespace DubboNet.Registry
             {
                 return NotifyChangedAsync(@event.getPath());
             }
-            return _connectionWatcher.process(@event);
+            return ForwardConnectionEventAsync(@event);
+        }
+
+        private async Task ForwardConnectionEventAsync(WatchedEvent @event)
+        {
+            await _connectionWatcher.process(@event).ConfigureAwait(false);
+            if (@event.get_Type() != Event.EventType.None
+                || @event.getState() != Event.KeeperState.SyncConnected)
+                return;
+            await RecoverPendingWatchesAsync().ConfigureAwait(false);
+        }
+
+        private void OnDefaultConnectionEvent(WatchedEvent @event)
+        {
+            if (@event?.get_Type() == Event.EventType.None
+                && @event.getState() == Event.KeeperState.SyncConnected)
+                _ = RecoverPendingWatchesAsync();
+        }
+
+        private async Task RecoverPendingWatchesAsync()
+        {
+            var pending = new List<WatchRegistration>();
+            lock (_syncRoot)
+            {
+                if (_disposed) return;
+                foreach (string service in _pendingWatchRecovery)
+                    if (_watchers.TryGetValue($"{_rootPath}{service}{ZooKeeperRegistryPaths.ProvidersSuffix}", out var registration))
+                        pending.Add(registration);
+            }
+            foreach (WatchRegistration registration in pending)
+            {
+                try
+                {
+                    await registration.Callback(new ProviderRegistryChange(registration.ServiceName))
+                        .ConfigureAwait(false);
+                }
+                catch (Exception error)
+                {
+                    MyLogger.LogWarning($"[ProviderWatchRecovery] {registration.ServiceName}: {error.Message}");
+                }
+            }
         }
 
         public async Task NotifyChangedAsync(string path)
@@ -165,9 +220,12 @@ namespace DubboNet.Registry
             WatchRegistration registration;
             lock (_syncRoot)
             {
-                if (_disposed || string.IsNullOrEmpty(path)
-                    || !_watchers.TryGetValue(path, out registration))
+                if (_disposed) return;
+                if (string.IsNullOrEmpty(path) || !_watchers.TryGetValue(path, out registration))
+                {
+                    MyLogger.LogDebug($"[ProviderWatch] No registered service for path '{path}'.");
                     return;
+                }
             }
             await registration.Callback(
                 new ProviderRegistryChange(registration.ServiceName)).ConfigureAwait(false);
@@ -180,10 +238,75 @@ namespace DubboNet.Registry
                 if (_disposed) return;
                 _disposed = true;
                 _watchers.Clear();
+                _pendingWatchRecovery.Clear();
             }
+            if (_zookeeper is IProviderZooKeeperConnectionEvents connectionEvents)
+                connectionEvents.ConnectionStateChanged -= OnDefaultConnectionEvent;
         }
 
         public async Task<ProviderRegistrySnapshot> GetSnapshotAsync(
+            string serviceName,
+            Func<ProviderRegistryChange, Task> onChanged)
+        {
+            ThrowIfDisposed();
+            if (onChanged == null) throw new ArgumentNullException(nameof(onChanged));
+            if (string.IsNullOrWhiteSpace(serviceName))
+                return Failure(serviceName, ProviderRegistrySnapshotState.InvalidRequest,
+                    "Provider service name cannot be empty.");
+
+            // Retain routing even if the very first network read fails.
+            string servicePath = $"{_rootPath}{serviceName}";
+            string providerPath = servicePath + ZooKeeperRegistryPaths.ProvidersSuffix;
+            RegisterWatch(servicePath, serviceName, onChanged);
+            RegisterWatch(providerPath, serviceName, onChanged);
+            ProviderRegistrySnapshot snapshot = await ReadSnapshotAsync(serviceName, onChanged)
+                .ConfigureAwait(false);
+            if (snapshot.IsRetryable)
+            {
+                lock (_syncRoot)
+                {
+                    if (_disposed) throw new ObjectDisposedException(nameof(ZooKeeperProviderRegistry));
+                    _pendingWatchRecovery.Add(serviceName);
+                }
+                await TryRearmWatchAsync(servicePath, providerPath).ConfigureAwait(false);
+            }
+            else
+            {
+                lock (_syncRoot) _pendingWatchRecovery.Remove(serviceName);
+            }
+            return snapshot;
+        }
+
+        // This is subscription repair, not another snapshot retry: preserve the original failure
+        // and its shared retry budget. Exists alone cannot watch provider child-list changes.
+        private async Task TryRearmWatchAsync(string servicePath, string providerPath)
+        {
+            if (!_zookeeper.IsConnected) return;
+            try
+            {
+                ThrowIfDisposed();
+                Stat provider = await _zookeeper.ExistsAsync(providerPath, retryTime: 0, watcher: this)
+                    .ConfigureAwait(false);
+                string childrenPath = providerPath;
+                if (provider == null)
+                {
+                    Stat service = await _zookeeper.ExistsAsync(servicePath, retryTime: 0, watcher: this)
+                        .ConfigureAwait(false);
+                    if (service == null) return;
+                    childrenPath = servicePath;
+                }
+                var children = await _zookeeper.GetChildrenAsync(childrenPath, retryTime: 0, watcher: this)
+                    .ConfigureAwait(false);
+                if (children == null)
+                    MyLogger.LogWarning($"[ProviderWatchRecovery] Could not re-arm children watch for '{childrenPath}'.");
+            }
+            catch (Exception error)
+            {
+                MyLogger.LogWarning($"[ProviderWatchRecovery] '{providerPath}': {error.Message}; awaiting retry or reconnection.");
+            }
+        }
+
+        private async Task<ProviderRegistrySnapshot> ReadSnapshotAsync(
             string serviceName,
             Func<ProviderRegistryChange, Task> onChanged)
         {

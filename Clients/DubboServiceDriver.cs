@@ -189,8 +189,11 @@ namespace DubboNet.Clients
                     foreach (var pair in latest)
                     {
                         DubboServiceEndPointInfo endpoint = pair.Value;
+                        if (string.IsNullOrWhiteSpace(endpoint.Interface)) endpoint.Interface = ServiceName;
                         if (_endpoints.TryGetValue(pair.Key, out var previous))
                         {
+                            if (previous.HasSameProviderConfiguration(endpoint))
+                                continue;
                             endpoint.InnerDubboActuatorSuite = previous.InnerDubboActuatorSuite;
                             if (previous.Weight != endpoint.Weight)
                                 foreach (MethodState method in _methods.Values)
