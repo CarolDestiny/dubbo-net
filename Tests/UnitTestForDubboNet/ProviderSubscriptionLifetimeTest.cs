@@ -158,6 +158,71 @@ public sealed class ProviderSubscriptionLifetimeTest
         return new WeakReference(client);
     }
 
+    [Fact]
+    public async Task CleanupCannotRemoveANewMetadataSubscriptionAfterCheckingInterest()
+    {
+        using var fixture = new ClientFixture();
+        var gate = new CleanupGate(fixture.Registry);
+        typeof(ProviderDiscovery).GetField("_adapter", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .SetValue(fixture.Discovery, gate);
+        var cleanup = Task.Run(() => typeof(DubboClient)
+            .GetMethod("ReleaseUnusedProviderSubscription", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .Invoke(fixture.Client, new object[] { "demo.MetadataRace" }));
+        await gate.Releasing.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var metadataResult = new TaskCompletionSource<Exception?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var metadataThread = new Thread(() =>
+        {
+            try
+            {
+                fixture.Client.GetServiceMethodsMetadataAsync("demo.MetadataRace").GetAwaiter().GetResult();
+                metadataResult.SetResult(null);
+            }
+            catch (Exception exception)
+            {
+                metadataResult.SetResult(exception);
+            }
+        }) { IsBackground = true };
+        try
+        {
+            metadataThread.Start();
+            // Both orderings park this synchronous fake read behind cleanup: before
+            // registration when serialized, or in its completion callback when racy.
+            // Release cleanup only once the metadata consumer has reached that seam.
+            Assert.True(SpinWait.SpinUntil(() => fixture.Client.HasCachedMetadata("demo.MetadataRace")
+                && (metadataThread.ThreadState & ThreadState.WaitSleepJoin) != 0,
+                TimeSpan.FromSeconds(5)), "Metadata lookup did not reach the cleanup race.");
+        }
+        finally
+        {
+            gate.Release.TrySetResult();
+        }
+        await cleanup.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.IsType<DubboMetadataException>(await metadataResult.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.True(fixture.Client.HasCachedMetadata("demo.MetadataRace"));
+        Assert.Equal(2, fixture.RoutingCount);
+        fixture.Backend.HasProvider = true;
+        int reads = fixture.Backend.Reads;
+        await fixture.Registry.NotifyChangedAsync("/dubbo/demo.MetadataRace/providers");
+        Assert.True(fixture.Backend.Reads > reads);
+    }
+
+    private sealed class CleanupGate : IProviderRegistryAdapter, IProviderRegistrySubscriptionCleanup
+    {
+        private readonly ZooKeeperProviderRegistry _inner;
+        internal TaskCompletionSource Releasing { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal CleanupGate(ZooKeeperProviderRegistry inner) => _inner = inner;
+        public Task<ProviderRegistrySnapshot> GetSnapshotAsync(string service, Func<ProviderRegistryChange, Task> onChanged) =>
+            _inner.GetSnapshotAsync(service, onChanged);
+        public void ReleaseService(string service)
+        {
+            Releasing.TrySetResult();
+            Release.Task.WaitAsync(TimeSpan.FromSeconds(10)).GetAwaiter().GetResult();
+            _inner.ReleaseService(service);
+        }
+        public void Dispose() => _inner.Dispose();
+    }
+
     private sealed class ClientFixture : IDisposable
     {
         internal DubboClient Client { get; } = new("127.0.0.1:1", new DubboClient.DubboClientConf

@@ -964,13 +964,11 @@ namespace DubboNet.Clients
                         };
                     var discovery = await DiscoverAndApplyProvidersAsync(nowServiceName, cancellationToken)
                         .ConfigureAwait(false);
-                    if (!discovery.Applied)
-                        continue;
                     ProviderRegistrySnapshot providerSnapshot = discovery.Snapshot;
-                    if (providerSnapshot.State == ProviderRegistrySnapshotState.Available)
+                    if (!discovery.Applied || providerSnapshot.State == ProviderRegistrySnapshotState.Available)
                     {
-                        // Discovery can expose overload metadata that was unavailable before
-                        // the first read. Select again only after updating the protocol constraint.
+                        // Either this read or a newer discovery may expose overload metadata.
+                        // Recheck the protocol constraint before selecting the latest driver.
                         requiredProtocol = await GetRequiredProtocolAsync(
                             nowServiceName, nowFuncName, invocation)
                             .WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -1221,18 +1219,16 @@ namespace DubboNet.Clients
         {
             var discovery = await DiscoverAndApplyProvidersAsync(serviceName).ConfigureAwait(false);
             ProviderRegistrySnapshot providerSnapshot = discovery.Snapshot;
-            if (!discovery.Applied)
-                return false;
-            if (!providerSnapshot.IsUsable)
+            if (discovery.Applied && !providerSnapshot.IsUsable)
             {
                 MyLogger.LogError(
                     $"[ReflushProviderByPathAsync] fail by {serviceName} : {providerSnapshot.ErrorInfo}");
                 return false;
             }
-            // A business lookup may already have installed the replacement driver while
-            // metadata still describes its predecessor. Driver equality cannot validate it.
+            // A business lookup may already have superseded this snapshot and installed
+            // the replacement driver. This notification still invalidates its metadata.
             await _metadataManager.RefreshCachedServiceAsync(serviceName).ConfigureAwait(false);
-            return discovery.Changed;
+            return discovery.Applied && discovery.Changed;
         }
 
         private async Task<(ProviderRegistrySnapshot Snapshot, bool Applied, bool Changed)>
@@ -1282,8 +1278,8 @@ namespace DubboNet.Clients
 
         private void ReleaseUnusedProviderSubscription(string serviceName)
         {
-            // Serialize release with BeginProviderSnapshotApplication. Driver membership
-            // is a lock-free lookup; no driver construction or disposal runs under this lock.
+            // Serialize release with business acquisition and metadata lookup startup.
+            // Driver membership is a lock-free lookup; cleanup never constructs a driver.
             lock (_providerSnapshotSequences)
             {
                 if (IsDisposed || _providerSnapshotSequences.ContainsKey(serviceName)
@@ -1331,8 +1327,15 @@ namespace DubboNet.Clients
         private async Task<IReadOnlyList<DubboServiceEndPointInfo>>
             GetProviderEndPointsForMetadataAsync(string serviceName)
         {
-            ProviderRegistrySnapshot result =
-                await DiscoverProvidersAsync(serviceName).ConfigureAwait(false);
+            Task<ProviderRegistrySnapshot> lookup;
+            lock (_providerSnapshotSequences)
+            {
+                // The metadata manager creates its cache entry before resolving providers.
+                // Starting under the cleanup guard ensures an earlier release finishes
+                // before we register; subsequent releases observe the cache interest.
+                lookup = DiscoverProvidersAsync(serviceName);
+            }
+            ProviderRegistrySnapshot result = await lookup.ConfigureAwait(false);
             if (result.State != ProviderRegistrySnapshotState.Available || result.EndPoints.Count == 0)
             {
                 throw new DubboMetadataException(

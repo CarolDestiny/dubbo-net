@@ -328,9 +328,15 @@ namespace DubboNet.Registry
                     if (!repaired.IsRetryable) snapshot = repaired;
                 }
             }
-            if (!snapshot.IsRetryable)
+            // A terminal failure stops immediate retries, but does not prove that
+            // the consumed watch was reinstalled. Retry on reconnection until a usable read.
+            lock (_syncRoot)
             {
-                lock (_syncRoot) _pendingWatchRecovery.Remove(serviceName);
+                if (_disposed) throw new ObjectDisposedException(nameof(ZooKeeperProviderRegistry));
+                if (snapshot.IsUsable)
+                    _pendingWatchRecovery.Remove(serviceName);
+                else
+                    _pendingWatchRecovery.Add(serviceName);
             }
             return snapshot;
         }

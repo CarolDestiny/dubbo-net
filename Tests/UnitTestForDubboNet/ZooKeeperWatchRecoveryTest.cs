@@ -130,6 +130,31 @@ public sealed class ZooKeeperWatchRecoveryTest
         Assert.Equal(1, events);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PermissionFailureRetainsRecoveryAfterAccessRestored(bool duringRepair)
+    {
+        var backend = new OneShotZooKeeper();
+        ProviderRegistrySnapshot? refreshed = null;
+        ProviderDiscovery? discovery = null;
+        using (discovery = ProviderDiscovery.ForZooKeeper(backend, "/dubbo/", new ConnectionWatcher(), () => { },
+            async service => refreshed = await discovery!.GetProviderEndPointsAsync(service),
+            new ProviderRegistryRetryPolicy(maxAttempts: 1)))
+        {
+            Assert.Equal(ProviderRegistrySnapshotState.Available,
+                (await discovery.GetProviderEndPointsAsync(Service)).State);
+            backend.ExistsFailures = duringRepair ? 1 : 0;
+            backend.Failure = "children-noauth";
+            await backend.EmitChildrenAsync();
+            Assert.Equal(ProviderRegistrySnapshotState.PermissionDenied, refreshed!.State);
+            Assert.False(backend.HasChildrenWatch);
+            backend.NotifyConnected();
+            Assert.Equal(ProviderRegistrySnapshotState.Available, refreshed.State);
+            Assert.True(backend.HasChildrenWatch);
+        }
+    }
+
     private static WatchedEvent Event(Watcher.Event.EventType type, string? path)
     {
         // ZooKeeperNetEx keeps its event constructors internal.
@@ -174,6 +199,7 @@ public sealed class ZooKeeperWatchRecoveryTest
         public Task<IReadOnlyList<string>> GetChildrenAsync(string path, int retryTime, Watcher watcher)
         {
             Assert.Equal(0, retryTime);
+            if (Failure == "children-noauth") { Failure = null; throw new KeeperException.NoAuthException(); }
             if (Failure == "children-throw") { Failure = null; throw new IOException("transient children failure"); }
             if (Failure == "children-null") { Failure = null; return Task.FromResult<IReadOnlyList<string>>(null!); }
             ChildrenWatcher = watcher; // only a successful server operation installs a watch
