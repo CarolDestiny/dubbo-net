@@ -92,6 +92,8 @@ namespace DubboNet.Clients
 
         private DubboDriverCollectionConf _innerDubboDriverCollectionConf = null;
 
+        internal event Action<string> ServiceRemoved;
+
         /// <summary>当前缓存的服务驱动数量。EN: Number of service drivers currently cached.</summary>
         public int Count => _disposed ? 0 : _dubboServiceDriverCollection.Count;
 
@@ -211,6 +213,7 @@ namespace DubboNet.Clients
                 _dubboServiceDriverCollection.TryRemove(serviceName, out removedServiceDriver);
                 if (removedServiceDriver != null)
                 {
+                    ServiceRemoved?.Invoke(serviceName);
                     //DubboServiceDriver Disposes时会维护_sourceDubboActuatorSuiteCollection
                     removedServiceDriver.Dispose();
                     return true;

@@ -16,6 +16,7 @@
  */
 
 using System;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace DubboNet.Registry
@@ -25,6 +26,7 @@ namespace DubboNet.Registry
     internal sealed class ProviderRegistryRetryPolicy
     {
         private readonly Func<TimeSpan, Task> _delayAsync;
+        private static readonly Func<TimeSpan, Task> DefaultDelay = Task.Delay;
         private readonly Func<double> _nextJitter;
         private readonly TimeSpan _baseDelay;
         private readonly TimeSpan _maxDelay;
@@ -53,9 +55,16 @@ namespace DubboNet.Registry
             if (double.IsNaN(jitterRatio) || double.IsInfinity(jitterRatio)
                 || jitterRatio < 0d || jitterRatio > 1d)
                 throw new ArgumentOutOfRangeException(nameof(jitterRatio));
+            // netstandard2.0 consumers include runtimes whose Task.Delay limit is
+            // Int32.MaxValue milliseconds. Include the positive jitter in validation.
+            const double maxTimerMilliseconds = int.MaxValue - 1d;
+            if (_baseDelay.TotalMilliseconds * (1d + jitterRatio) > maxTimerMilliseconds)
+                throw new ArgumentOutOfRangeException(nameof(baseDelay));
+            if (_maxDelay.TotalMilliseconds * (1d + jitterRatio) > maxTimerMilliseconds)
+                throw new ArgumentOutOfRangeException(nameof(maxDelay));
             _jitterRatio = jitterRatio;
             MaxAttempts = maxAttempts;
-            _delayAsync = delayAsync ?? Task.Delay;
+            _delayAsync = delayAsync ?? DefaultDelay;
             _nextJitter = nextJitter ?? NextRandomJitter;
         }
 
@@ -72,11 +81,16 @@ namespace DubboNet.Registry
 
         internal int MaxAttempts { get; }
 
-        internal async Task DelayBeforeRetryAsync(int retryNumber)
+        internal async Task DelayBeforeRetryAsync(int retryNumber, CancellationToken cancellationToken = default)
         {
             if (retryNumber <= 0)
                 throw new ArgumentOutOfRangeException(nameof(retryNumber));
-            await _delayAsync(GetDelay(retryNumber)).ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+            TimeSpan delay = GetDelay(retryNumber);
+            if (_delayAsync == DefaultDelay)
+                await Task.Delay(delay, cancellationToken).ConfigureAwait(false);
+            else
+                await _delayAsync(delay).WaitAsync(cancellationToken).ConfigureAwait(false);
         }
 
         private TimeSpan GetDelay(int retryNumber)

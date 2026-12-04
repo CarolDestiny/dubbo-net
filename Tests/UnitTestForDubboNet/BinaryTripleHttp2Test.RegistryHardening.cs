@@ -95,7 +95,7 @@ public partial class BinaryTripleHttp2Test
     }
 
     [Fact]
-    public async Task UnchangedProvidersDoNotReloadCachedMetadataButChangesAndEmptyDo()
+    public async Task ProviderNotificationsRefreshCachedMetadataEvenWhenDriverIsUnchanged()
     {
         await using var first = await Server.StartAsync();
         await using var second = await Server.StartAsync();
@@ -120,7 +120,8 @@ public partial class BinaryTripleHttp2Test
 
         await fixture.Registry.NotifyAsync();
         await fixture.WaitForRefreshAsync();
-        Assert.Equal(before, metadataReads);
+        Assert.True(metadataReads > before);
+        before = metadataReads;
 
         fixture.Registry.SetProvider(first.Port, publication + "&revision=updated");
         await fixture.Registry.NotifyAsync();

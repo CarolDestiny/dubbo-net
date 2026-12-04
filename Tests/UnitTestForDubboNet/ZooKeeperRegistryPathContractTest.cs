@@ -67,6 +67,70 @@ namespace UnitTestForDubboNet
             }
         }
 
+        [Fact]
+        public async Task MissingProvidersDoesNotRequireListingTheInterfaceNode()
+        {
+            var backend = new FakeProviderZooKeeper();
+            backend.Nodes["/apps/com.foo.Service"] = NodeWithChildren(1);
+            backend.ChildrenReader = path => throw new KeeperException.NoAuthException();
+            using var discovery = ProviderDiscovery.ForZooKeeper(backend, "/apps/",
+                new DubboClientZookeeperWatcher(null!), () => { });
+
+            var result = await discovery.GetProviderEndPointsAsync("com.foo.Service");
+
+            Assert.Equal(ProviderRegistrySnapshotState.Empty, result.State);
+            Assert.Equal(0, backend.ChildrenReads);
+            Assert.Contains("/apps/com.foo.Service/providers", backend.ExistenceWatchPaths);
+        }
+
+        [Fact]
+        public async Task SuccessfulWatchRepairReturnsTheReplacementSnapshot()
+        {
+            var backend = new FakeProviderZooKeeper();
+            backend.Nodes["/apps/com.foo.Service/providers"] = NodeWithChildren(1);
+            backend.ChildrenReader = _ => backend.ChildrenReads == 1
+                ? throw new IOException("last snapshot read failed")
+                : Task.FromResult<IReadOnlyList<string>>(new[] { Uri.EscapeDataString("tri://127.0.0.1:50051/com.foo.Service") });
+            using var discovery = ProviderDiscovery.ForZooKeeper(backend, "/apps/",
+                new DubboClientZookeeperWatcher(null!), () => { },
+                retryPolicy: new ProviderRegistryRetryPolicy(maxAttempts: 1));
+
+            var result = await discovery.GetProviderEndPointsAsync("com.foo.Service");
+
+            Assert.Equal(ProviderRegistrySnapshotState.Available, result.State);
+            Assert.Equal(50051, Assert.Single(result.EndPoints).EndPoint.Port);
+        }
+
+        [Theory]
+        [InlineData("bad//Service")]
+        [InlineData("bad/../Service")]
+        [InlineData("bad\u0001Service")]
+        public async Task InvalidComposedPathsDoNotRegisterOrRead(string service)
+        {
+            var backend = new FakeProviderZooKeeper();
+            using var discovery = ProviderDiscovery.ForZooKeeper(backend, "/apps/",
+                new DubboClientZookeeperWatcher(null!), () => { },
+                retryPolicy: new ProviderRegistryRetryPolicy(delayAsync: _ => throw new Exception("must not retry")));
+            var result = await discovery.GetProviderEndPointsAsync(service);
+            Assert.Equal(ProviderRegistrySnapshotState.InvalidRequest, result.State);
+            Assert.Empty(backend.ExistingPaths);
+            Assert.Empty(backend.ExistenceWatchPaths);
+        }
+
+        [Fact]
+        public async Task SdkLocalArgumentErrorsAreNotRetryable()
+        {
+            var backend = new FakeProviderZooKeeper();
+            backend.Nodes["/apps/com.foo.Service/providers"] = NodeWithChildren(1);
+            backend.ChildrenReader = _ => throw new ArgumentException("invalid SDK path");
+            using var discovery = ProviderDiscovery.ForZooKeeper(backend, "/apps/",
+                new DubboClientZookeeperWatcher(null!), () => { },
+                retryPolicy: new ProviderRegistryRetryPolicy(delayAsync: _ => throw new Exception("must not retry")));
+            Assert.Equal(ProviderRegistrySnapshotState.InvalidRequest,
+                (await discovery.GetProviderEndPointsAsync("com.foo.Service")).State);
+            Assert.Equal(1, backend.ChildrenReads);
+        }
+
         [Theory]
         [InlineData("tri://127.0.0.1/com.foo.Service", true)]
         [InlineData("tri://127.0.0.1/com.foo.Service", false)]
@@ -106,12 +170,10 @@ namespace UnitTestForDubboNet
             Assert.Equal("no provider in [com.foo.Service]", result.ErrorInfo);
             Assert.Equal(new[]
             {
-                "/apps/com.foo.Service/providers",
-                "/apps/com.foo.Service",
-                "/apps/com.foo.Service"
+                "/apps/com.foo.Service/providers"
             },
                 zooKeeper.ExistingPaths);
-            Assert.Equal(new[] { "/apps/com.foo.Service" }, zooKeeper.ExistenceWatchPaths);
+            Assert.Equal(new[] { "/apps/com.foo.Service/providers" }, zooKeeper.ExistenceWatchPaths);
             Assert.Equal(0, zooKeeper.ChildrenReads);
         }
 
@@ -146,7 +208,7 @@ namespace UnitTestForDubboNet
                 zooKeeper.Children!.Add(Uri.EscapeDataString(
                     "dubbo://127.0.0.1:20880/com.foo.Service?application=demo"));
                 await Assert.IsAssignableFrom<IProviderChangeWatch>(zooKeeper.ExistenceWatcher)
-                    .NotifyChangedAsync(servicePath);
+                    .NotifyChangedAsync(providerPath);
 
                 ProviderRegistrySnapshot current =
                     await refreshed.Task.WaitAsync(TimeSpan.FromSeconds(5));
@@ -196,8 +258,8 @@ namespace UnitTestForDubboNet
             Assert.Equal(ProviderRegistrySnapshotState.Unavailable, result.State);
             // Three snapshot attempts plus one best-effort watch repair per failure.
             Assert.Equal(6, zooKeeper.ChildrenReads);
-            // Each attempt confirms the provider node after null children, then repairs the watch.
-            Assert.Equal(6, zooKeeper.ExistenceWatchPaths.Count);
+            // Each initial/repair read watches existence and confirms a null children result.
+            Assert.Equal(12, zooKeeper.ExistenceWatchPaths.Count);
             Assert.NotEmpty(zooKeeper.ExistsRetryTimes);
             Assert.All(zooKeeper.ExistsRetryTimes, retryTime => Assert.Equal(0, retryTime));
             Assert.All(zooKeeper.ChildrenRetryTimes, retryTime => Assert.Equal(0, retryTime));
@@ -301,7 +363,7 @@ namespace UnitTestForDubboNet
 
 
         [Fact]
-        public async Task ZooKeeperDiscovery_WatchesServiceNodeUntilProvidersNodeIsRecreated()
+        public async Task ZooKeeperDiscovery_WatchesProviderNodeUntilItIsRecreated()
         {
             var zooKeeper = new FakeProviderZooKeeper();
             const string servicePath = "/apps/com.foo.Service";
@@ -335,19 +397,19 @@ namespace UnitTestForDubboNet
                 ProviderRegistrySnapshot empty =
                     await discovery.GetProviderEndPointsAsync("com.foo.Service");
                 Assert.Equal(ProviderRegistrySnapshotState.Empty, empty.State);
-                Assert.Equal(servicePath, zooKeeper.LastChildrenPath);
+                Assert.Equal(providerPath, zooKeeper.LastChildrenPath);
 
                 zooKeeper.Nodes[providerPath] = NodeWithChildren(1);
                 zooKeeper.Children.Add(Uri.EscapeDataString(
                     "tri://127.0.0.2:50051/com.foo.Service?application=demo"));
                 await Assert.IsAssignableFrom<IProviderChangeWatch>(zooKeeper.ReceivedWatcher)
-                    .NotifyChangedAsync(servicePath);
+                    .NotifyChangedAsync(providerPath);
 
                 ProviderRegistrySnapshot recovered =
                     await providerReturned.Task.WaitAsync(TimeSpan.FromSeconds(5));
                 Assert.Single(recovered.EndPoints);
                 Assert.Equal(50051, recovered.EndPoints[0].EndPoint.Port);
-                Assert.Equal(3, zooKeeper.ChildrenReads);
+                Assert.Equal(2, zooKeeper.ChildrenReads);
             }
         }
 
@@ -434,7 +496,7 @@ namespace UnitTestForDubboNet
             Assert.All(zooKeeper.ExistsRetryTimes, retryTime => Assert.Equal(0, retryTime));
             Assert.All(zooKeeper.ChildrenRetryTimes, retryTime => Assert.Equal(0, retryTime));
             Assert.Equal(1, recoveries);
-            Assert.Equal(new[] { providerPath }, zooKeeper.ExistenceWatchPaths);
+            Assert.Equal(new[] { providerPath, providerPath }, zooKeeper.ExistenceWatchPaths);
         }
 
         [Fact]

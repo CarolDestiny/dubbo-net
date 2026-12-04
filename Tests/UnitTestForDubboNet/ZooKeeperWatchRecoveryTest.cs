@@ -42,9 +42,12 @@ public sealed class ZooKeeperWatchRecoveryTest
         {
             Assert.Equal(ProviderRegistrySnapshotState.Available,
                 (await discovery.GetProviderEndPointsAsync(Service)).State);
+            backend.Children.Clear();
+            backend.Children.Add(Uri.EscapeDataString("tri://127.0.0.1:23456/demo.Service"));
             backend.Failure = failure;
             await backend.EmitChildrenAsync();
-            Assert.Equal(ProviderRegistrySnapshotState.Unavailable, refreshed!.State);
+            Assert.Equal(ProviderRegistrySnapshotState.Available, refreshed!.State);
+            Assert.Equal(23456, Assert.Single(refreshed.EndPoints).EndPoint.Port);
             Assert.True(backend.HasChildrenWatch);
 
             backend.Children.Clear();
@@ -97,7 +100,7 @@ public sealed class ZooKeeperWatchRecoveryTest
         var backend = new OneShotZooKeeper { ExistsFailures = 1 };
         int notifications = 0;
         var registry = new ZooKeeperProviderRegistry(backend, "/dubbo/", new ConnectionWatcher(), () => { });
-        Assert.Equal(ProviderRegistrySnapshotState.Unavailable,
+        Assert.Equal(ProviderRegistrySnapshotState.Available,
             (await registry.GetSnapshotAsync(Service, _ => { notifications++; return Task.CompletedTask; })).State);
         await backend.EmitChildrenAsync();
         Assert.Equal(1, notifications);

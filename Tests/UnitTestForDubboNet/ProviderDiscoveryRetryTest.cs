@@ -164,6 +164,39 @@ public sealed class ProviderDiscoveryRetryTest
         Assert.True(second.DiscoverySequence > first.DiscoverySequence);
     }
 
+    [Fact]
+    public async Task DisposalReleasesWaitersWithoutWaitingForBackoff()
+    {
+        var adapter = new ScriptedAdapter(_ => Snapshot(ProviderRegistrySnapshotState.Unavailable));
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var discovery = ProviderDiscovery.ForAdapter(adapter, _ => Task.CompletedTask,
+            new ProviderRegistryRetryPolicy(delayAsync: _ => { started.TrySetResult(); return gate.Task; }));
+        var pending = discovery.GetProviderEndPointsAsync(ServiceName);
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        try
+        {
+            discovery.Dispose();
+            await Assert.ThrowsAsync<ObjectDisposedException>(() => pending.WaitAsync(TimeSpan.FromSeconds(2)));
+            Assert.Equal(1, adapter.Calls);
+        }
+        finally { gate.TrySetResult(); }
+    }
+
+    [Fact]
+    public async Task DisposalCancelsTheDefaultLongBackoff()
+    {
+        var adapter = new ScriptedAdapter(_ => Snapshot(ProviderRegistrySnapshotState.Unavailable));
+        using var discovery = ProviderDiscovery.ForAdapter(adapter, _ => Task.CompletedTask,
+            new ProviderRegistryRetryPolicy(baseDelay: TimeSpan.FromMinutes(1),
+                maxDelay: TimeSpan.FromMinutes(1), jitterRatio: 0));
+        var pending = discovery.GetProviderEndPointsAsync(ServiceName);
+        Assert.False(pending.IsCompleted);
+        discovery.Dispose();
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => pending.WaitAsync(TimeSpan.FromSeconds(2)));
+        Assert.Equal(1, adapter.Calls);
+    }
+
     private static ProviderRegistrySnapshot Snapshot(
         ProviderRegistrySnapshotState state,
         string? errorInfo = null) =>

@@ -55,8 +55,10 @@ namespace DubboNet.Registry
         private readonly IProviderRegistryAdapter _adapter;
         private readonly Func<ProviderRegistryChange, Task> _onChanged;
         private readonly ProviderRegistryRetryPolicy _retryPolicy;
+        private readonly Action<string> _onLookupCompleted;
         private readonly ConcurrentDictionary<string, Lazy<Task<ProviderRegistrySnapshot>>> _inFlight =
             new ConcurrentDictionary<string, Lazy<Task<ProviderRegistrySnapshot>>>(StringComparer.Ordinal);
+        private readonly CancellationTokenSource _lifetime = new CancellationTokenSource();
         private int _disposed;
         private long _snapshotSequence;
 
@@ -67,7 +69,8 @@ namespace DubboNet.Registry
             Watcher watcher,
             Func<string, Task> onRegistryChanged,
             Action onRegistryRecovered,
-            ProviderRegistryRetryPolicy retryPolicy = null)
+            ProviderRegistryRetryPolicy retryPolicy = null,
+            Action<string> onLookupCompleted = null)
         {
             if ((zookeeper is null) == (nacos is null))
                 throw new ArgumentException("Exactly one Provider registry is required.");
@@ -76,6 +79,7 @@ namespace DubboNet.Registry
             if (onRegistryChanged == null)
                 throw new ArgumentNullException(nameof(onRegistryChanged));
 
+            _onLookupCompleted = onLookupCompleted;
             _onChanged = OnRegistryChangedAsync;
             _registryChanged = onRegistryChanged;
             _retryPolicy = retryPolicy ?? ProviderRegistryRetryPolicy.Default;
@@ -190,11 +194,20 @@ namespace DubboNet.Registry
             }
         }
 
+        internal bool HasPendingLookup(string serviceName) => _inFlight.ContainsKey(serviceName);
+
+        internal void ReleaseService(string serviceName)
+        {
+            if (_adapter is IProviderRegistrySubscriptionCleanup subscriptions)
+                subscriptions.ReleaseService(serviceName);
+        }
+
         internal bool IsDisposed => Volatile.Read(ref _disposed) != 0;
 
         public void Dispose()
         {
             if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+            _lifetime.Cancel();
             _adapter.Dispose();
         }
 
@@ -219,6 +232,7 @@ namespace DubboNet.Registry
                     new KeyValuePair<string, Lazy<Task<ProviderRegistrySnapshot>>>(
                         serviceName,
                         pending));
+                _onLookupCompleted?.Invoke(serviceName);
             }
         }
 
@@ -246,7 +260,14 @@ namespace DubboNet.Registry
                         Interlocked.Increment(ref _snapshotSequence));
                 }
 
-                await _retryPolicy.DelayBeforeRetryAsync(attempt).ConfigureAwait(false);
+                try
+                {
+                    await _retryPolicy.DelayBeforeRetryAsync(attempt, _lifetime.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (IsDisposed)
+                {
+                    throw new ObjectDisposedException(nameof(ProviderDiscovery));
+                }
                 ThrowIfDisposed();
             }
 

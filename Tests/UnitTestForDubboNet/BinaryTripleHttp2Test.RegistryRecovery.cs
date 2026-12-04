@@ -403,12 +403,12 @@ public partial class BinaryTripleHttp2Test
         internal DubboClient Client { get; }
         internal ControlledRegistry Registry { get; } = new();
 
-        internal RegistryRecoveryClient(int port)
+        internal RegistryRecoveryClient(int port, TripleWireMode wireMode = TripleWireMode.Hessian2Wrapper)
         {
             Registry.SetProvider(port);
             Client = new DubboClient("127.0.0.1:1", new DubboClient.DubboClientConf
             {
-                TripleWireMode = TripleWireMode.Hessian2Wrapper,
+                TripleWireMode = wireMode,
                 DubboRequestTimeout = 5000
             });
             // Only the external registry is replaced; all routing and HTTP/2 dispatch is real.
@@ -445,6 +445,27 @@ public partial class BinaryTripleHttp2Test
                 BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(Client)!;
             typeof(DubboMetadataManager).GetField("_metadataExists",
                 BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(manager, exists);
+        }
+
+        internal void SetMetadataCenterLoader(Func<string, byte[]> loader)
+        {
+            var metadataField = typeof(DubboClient).GetField("_metadataManager", BindingFlags.Instance | BindingFlags.NonPublic)!;
+            ((IDisposable)metadataField.GetValue(Client)!).Dispose();
+            var connection = (DubboNet.Clients.RegistryClient.MyZookeeper)typeof(DubboClient)
+                .GetField("_metadataMyZookeeper", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(Client)!;
+            var stat = new org.apache.zookeeper.data.Stat(1, 2, 3, 4, 5, 6, 7, 8, 9, 1, 11);
+            metadataField.SetValue(Client, new DubboMetadataManager(connection, "/dubbo",
+                async service => (await DiscoverAsync(service)).EndPoints,
+                (_, _) => Task.FromResult(DubboTelnetMetadataResult.Failure("not needed")),
+                (_, _) => Task.FromResult(stat),
+                (path, _) =>
+                {
+                    var result = (org.apache.zookeeper.DataResult)System.Runtime.CompilerServices.RuntimeHelpers
+                        .GetUninitializedObject(typeof(org.apache.zookeeper.DataResult));
+                    typeof(org.apache.zookeeper.DataResult).GetField("Data")!.SetValue(result, loader(path));
+                    typeof(org.apache.zookeeper.NodeResult).GetField("Stat")!.SetValue(result, stat);
+                    return Task.FromResult(result);
+                }));
         }
 
         internal IDictionary SnapshotApplications => (IDictionary)typeof(DubboClient)

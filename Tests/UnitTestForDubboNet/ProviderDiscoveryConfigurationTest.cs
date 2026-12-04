@@ -91,6 +91,15 @@ public sealed class ProviderDiscoveryConfigurationTest
     }
 
     [Theory]
+    [InlineData(60, 0)]
+    [InlineData(20, 0.5)]
+    public void RetryDelayBeyondPortableTimerRangeIsRejected(double days, double jitter)
+    {
+        Assert.Throws<ArgumentOutOfRangeException>(() => new ProviderRegistryRetryPolicy(
+            maxAttempts: 2, baseDelay: TimeSpan.FromDays(days), maxDelay: TimeSpan.FromDays(days), jitterRatio: jitter));
+    }
+
+    [Theory]
     [InlineData(0.0, 0.0, 100)]
     [InlineData(0.5, 0.0, 50)]
     [InlineData(0.5, 1.0, 150)]

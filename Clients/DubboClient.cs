@@ -463,7 +463,7 @@ namespace DubboNet.Clients
                     if (InnerRegistryState == RegistryState.LostConnect
                         || InnerRegistryState == RegistryState.DisConnect)
                         _ = ReLoadDubboDriverCollection();
-                }, providerRetryPolicy);
+                }, providerRetryPolicy, ReleaseUnusedProviderSubscription);
             _dubboDriverCollection = new DubboDriverCollection(_retainDubboActuatorSuiteCollection, new DubboDriverCollection.DubboDriverCollectionConf()
             {
                 DefaultServiceName = DefaultServiceName,
@@ -478,6 +478,7 @@ namespace DubboNet.Clients
                 NowLoadBalanceMode = NowLoadBalanceMode
             });
 
+            _dubboDriverCollection.ServiceRemoved += ReleaseUnusedProviderSubscription;
             _consumerRegistration = ConsumerRegistrationConfiguration.CreateLease(
                 _innerMyZookeeper, _innerMyNacos, DubboRootPath);
 
@@ -967,7 +968,14 @@ namespace DubboNet.Clients
                         continue;
                     ProviderRegistrySnapshot providerSnapshot = discovery.Snapshot;
                     if (providerSnapshot.State == ProviderRegistrySnapshotState.Available)
+                    {
+                        // Discovery can expose overload metadata that was unavailable before
+                        // the first read. Select again only after updating the protocol constraint.
+                        requiredProtocol = await GetRequiredProtocolAsync(
+                            nowServiceName, nowFuncName, invocation)
+                            .WaitAsync(cancellationToken).ConfigureAwait(false);
                         continue;
+                    }
                     string errorInfo = providerSnapshot.ErrorInfo
                         ?? $"no provider endpoint in [{nowServiceName}]";
                     string message = $"[SendRequestAsync] GetSeviceProviderEndPoints fail {nowServiceName} -> {errorInfo}";
@@ -1221,8 +1229,9 @@ namespace DubboNet.Clients
                     $"[ReflushProviderByPathAsync] fail by {serviceName} : {providerSnapshot.ErrorInfo}");
                 return false;
             }
-            if (discovery.Changed && _dubboDriverCollection.HasServiceDriver(serviceName))
-                await _metadataManager.RefreshCachedServiceAsync(serviceName).ConfigureAwait(false);
+            // A business lookup may already have installed the replacement driver while
+            // metadata still describes its predecessor. Driver equality cannot validate it.
+            await _metadataManager.RefreshCachedServiceAsync(serviceName).ConfigureAwait(false);
             return discovery.Changed;
         }
 
@@ -1267,6 +1276,21 @@ namespace DubboNet.Clients
                 // No older application can arrive once every overlapping caller is done.
                 if (--application.Readers == 0)
                     _providerSnapshotSequences.Remove(serviceName);
+                ReleaseUnusedProviderSubscription(serviceName);
+            }
+        }
+
+        private void ReleaseUnusedProviderSubscription(string serviceName)
+        {
+            // Serialize release with BeginProviderSnapshotApplication. Driver membership
+            // is a lock-free lookup; no driver construction or disposal runs under this lock.
+            lock (_providerSnapshotSequences)
+            {
+                if (IsDisposed || _providerSnapshotSequences.ContainsKey(serviceName)
+                    || _providerDiscovery.HasPendingLookup(serviceName)
+                    || HasServiceDriver(serviceName) || HasCachedMetadata(serviceName))
+                    return;
+                _providerDiscovery.ReleaseService(serviceName);
             }
         }
 
@@ -1282,6 +1306,10 @@ namespace DubboNet.Clients
                 ThrowIfDisposed();
                 if (snapshot.DiscoverySequence < application.LatestSequence)
                     return false;
+                // A failed read is not an authoritative routing update. It must not
+                // discard an overlapping usable snapshot that has yet to be applied.
+                if (!snapshot.IsUsable)
+                    return true;
                 application.LatestSequence = snapshot.DiscoverySequence;
                 if (snapshot.State == ProviderRegistrySnapshotState.Available)
                     changed = _dubboDriverCollection.AddDubboServiceDriver(

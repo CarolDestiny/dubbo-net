@@ -65,7 +65,8 @@ public sealed class ZooKeeperProviderDiscoveryEndToEndTests
         Assert.True(await publisher.ConnectZooKeeperAsync());
         ZooKeeper writer = publisher.zooKeeper;
         var createdPaths = new List<string>();
-        var changes = Channel.CreateUnbounded<ProviderRegistrySnapshot>();
+        int generation = 0;
+        var changes = Channel.CreateUnbounded<(int Generation, ProviderRegistrySnapshot Snapshot)>();
 
         async Task CreateAsync(string path)
         {
@@ -86,7 +87,9 @@ public sealed class ZooKeeperProviderDiscoveryEndToEndTests
                 {
                     try
                     {
-                        changes.Writer.TryWrite(await discovery!.GetProviderEndPointsAsync(name));
+                        int startedInGeneration = Volatile.Read(ref generation);
+                        var snapshot = await discovery!.GetProviderEndPointsAsync(name);
+                        changes.Writer.TryWrite((startedInGeneration, snapshot));
                     }
                     catch (Exception error)
                     {
@@ -105,13 +108,19 @@ public sealed class ZooKeeperProviderDiscoveryEndToEndTests
                     ProviderRegistrySnapshotState.Available);
                 Assert.Equal(initialPort, Assert.Single(initial.EndPoints).EndPoint.Port);
 
+                int emptyGeneration = Interlocked.Increment(ref generation);
                 await writer.deleteAsync(ProviderPath(initialPort));
                 ProviderRegistrySnapshot empty = await NextSnapshotAsync(changes.Reader,
-                    ProviderRegistrySnapshotState.Empty);
+                    ProviderRegistrySnapshotState.Empty, minimumGeneration: emptyGeneration);
                 Assert.Empty(empty.EndPoints);
 
+                int deletionGeneration = Interlocked.Increment(ref generation);
                 await writer.deleteAsync(providersPath);
-                await NextSnapshotAsync(changes.Reader, ProviderRegistrySnapshotState.Empty);
+                // A queued Empty from deleting the last provider is not evidence
+                // that deletion of the providers directory was observed.
+                await NextSnapshotAsync(changes.Reader, ProviderRegistrySnapshotState.Empty,
+                    snapshot => snapshot.ErrorInfo == $"no provider in [{service}]",
+                    minimumGeneration: deletionGeneration);
                 await writer.deleteAsync(servicePath);
                 await CreateAsync(servicePath);
                 await CreateAsync(providersPath);
@@ -132,14 +141,37 @@ public sealed class ZooKeeperProviderDiscoveryEndToEndTests
         }
     }
 
+    [Fact]
+    public async Task DirectoryDeletionAssertionIgnoresAnEarlierEmptyProviderList()
+    {
+        const string service = "demo.Service";
+        var changes = Channel.CreateUnbounded<(int Generation, ProviderRegistrySnapshot Snapshot)>();
+        var earlier = new ProviderRegistrySnapshot(service,
+            Array.Empty<DubboNet.Clients.DataModle.DubboServiceEndPointInfo>(),
+            ProviderRegistrySnapshotState.Empty, $"no provider endpoint in [{service}]");
+        var deletion = new ProviderRegistrySnapshot(service,
+            Array.Empty<DubboNet.Clients.DataModle.DubboServiceEndPointInfo>(),
+            ProviderRegistrySnapshotState.Empty, $"no provider in [{service}]");
+        changes.Writer.TryWrite((0, deletion)); // delayed callback from an earlier missing-directory phase
+        changes.Writer.TryWrite((1, earlier)); // current phase, but only the provider list was empty
+        changes.Writer.TryWrite((1, deletion));
+
+        Assert.Same(deletion, await NextSnapshotAsync(changes.Reader, ProviderRegistrySnapshotState.Empty,
+            snapshot => snapshot.ErrorInfo == $"no provider in [{service}]", minimumGeneration: 1));
+        Assert.False(changes.Reader.TryRead(out _));
+    }
+
     private static async Task<ProviderRegistrySnapshot> NextSnapshotAsync(
-        ChannelReader<ProviderRegistrySnapshot> changes, ProviderRegistrySnapshotState state)
+        ChannelReader<(int Generation, ProviderRegistrySnapshot Snapshot)> changes, ProviderRegistrySnapshotState state,
+        Func<ProviderRegistrySnapshot, bool>? matches = null, int minimumGeneration = 0)
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         while (true)
         {
-            ProviderRegistrySnapshot snapshot = await changes.ReadAsync(timeout.Token);
-            if (snapshot.State == state) return snapshot;
+            var change = await changes.ReadAsync(timeout.Token);
+            if (change.Generation < minimumGeneration) continue;
+            ProviderRegistrySnapshot snapshot = change.Snapshot;
+            if (snapshot.State == state && (matches == null || matches(snapshot))) return snapshot;
             Assert.True(snapshot.IsUsable, snapshot.ErrorInfo);
         }
     }
