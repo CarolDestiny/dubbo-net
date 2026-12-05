@@ -499,6 +499,30 @@ public class LoadBalancingTest
     }
 
     [Fact]
+    public void DriverCreationRechecksInterestBeforePublication()
+    {
+        var shared = new Dictionary<DubboEndpointKey, DubboActuatorSuiteEndPintInfo>();
+        using var collection = new DubboDriverCollection(shared,
+            new DubboDriverCollection.DubboDriverCollectionConf { MaintainServiceNum = 1 });
+        Assert.True(collection.AddDubboServiceDriver("demo.Retained", new List<DubboServiceEndPointInfo>()));
+        var retained = Assert.Single(collection.Cast<DubboServiceDriver>());
+        var endpoint = DubboServiceEndPointInfo.GetDubboServiceEndPointInfo(
+            new Uri("tri://127.0.0.1:12345/demo.Cancelled"));
+        int checks = 0;
+
+        Assert.False(collection.AddDubboServiceDriver("demo.Cancelled", new() { endpoint }, () =>
+        {
+            if (++checks == 1) return true;
+            Assert.Single(shared); // The candidate now owns an actuator reference.
+            return false;
+        }));
+
+        Assert.Equal(2, checks);
+        Assert.Same(retained, Assert.Single(collection.Cast<DubboServiceDriver>()));
+        Assert.Empty(shared);
+    }
+
+    [Fact]
     public async Task ConcurrentCollectionDisposalAndRegistryCallbacksCannotResurrectDrivers()
     {
         var shared = new Dictionary<DubboEndpointKey, DubboActuatorSuiteEndPintInfo>();

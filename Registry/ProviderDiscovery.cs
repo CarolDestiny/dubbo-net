@@ -211,15 +211,24 @@ namespace DubboNet.Registry
             _adapter.Dispose();
         }
 
-        internal async Task<ProviderRegistrySnapshot> GetProviderEndPointsAsync(
-            string serviceName)
+        internal async Task<ProviderRegistrySnapshot> GetProviderEndPointsAsync(string serviceName) =>
+            await CompleteLookupAsync(serviceName, RegisterLookup(serviceName)).ConfigureAwait(false);
+
+        // Reserve the shared lookup without evaluating the factory. Callers may
+        // register under the subscription cleanup guard, but must complete outside it.
+        internal Lazy<Task<ProviderRegistrySnapshot>> RegisterLookup(string serviceName)
         {
             ThrowIfDisposed();
-            Lazy<Task<ProviderRegistrySnapshot>> pending = _inFlight.GetOrAdd(
+            return _inFlight.GetOrAdd(
                 serviceName,
                 name => new Lazy<Task<ProviderRegistrySnapshot>>(
                     () => DiscoverAsync(name),
                     LazyThreadSafetyMode.ExecutionAndPublication));
+        }
+
+        internal async Task<ProviderRegistrySnapshot> CompleteLookupAsync(
+            string serviceName, Lazy<Task<ProviderRegistrySnapshot>> pending)
+        {
             try
             {
                 ProviderRegistrySnapshot result = await pending.Value.ConfigureAwait(false);

@@ -133,12 +133,20 @@ namespace DubboNet.Clients
         /// </summary>
         /// <param name="serviceName">服务名称。EN: Service name.</param>
         /// <param name="dbEpList">服务节点信息。EN: Provider endpoint metadata for the service.</param>
+        /// <param name="canCreate">在构造和发布缺失的驱动前检查。EN: Optional guard checked before constructing and before publishing a missing driver.</param>
         /// <returns>集合或现有驱动发生实际变化时为 <see langword="true"/>。EN: <see langword="true"/> when the collection or an existing driver changed.</returns>
         /// <exception cref="ArgumentNullException"><paramref name="serviceName"/> 为空。EN: <paramref name="serviceName"/> is null or empty.</exception>
         /// <exception cref="ArgumentException"><paramref name="dbEpList"/> 为空。EN: <paramref name="dbEpList"/> is null.</exception>
+        public bool AddDubboServiceDriver(string serviceName, List<DubboServiceEndPointInfo> dbEpList,
+            Func<bool> canCreate = null) =>
+            TryApplyDubboServiceDriver(serviceName, dbEpList, canCreate, out bool changed) && changed;
+
+        // An unchanged driver has accepted the snapshot; a rejected insertion has not.
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.Synchronized)]
-        public bool AddDubboServiceDriver(string serviceName, List<DubboServiceEndPointInfo> dbEpList)
+        internal bool TryApplyDubboServiceDriver(string serviceName, List<DubboServiceEndPointInfo> dbEpList,
+            Func<bool> canCreate, out bool changed)
         {
+            changed = false;
             if (_disposed) throw new ObjectDisposedException(nameof(DubboDriverCollection));
             if (string.IsNullOrEmpty(serviceName))
             {
@@ -154,11 +162,13 @@ namespace DubboNet.Clients
             if (_dubboServiceDriverCollection.ContainsKey(serviceName))
             {
                 DubboServiceDriver tempDubboServiceDriver = _dubboServiceDriverCollection[serviceName];
-                return tempDubboServiceDriver.UpdateActuatorSuiteEndPoints(dbEpList)>0;
+                changed = tempDubboServiceDriver.UpdateActuatorSuiteEndPoints(dbEpList) > 0;
+                return true;
             }
             //需要创建新的DubboServiceDriver
             else
             {
+                if (canCreate != null && !canCreate()) return false;
                 DubboServiceDriver tempDubboServiceDriver = new DubboServiceDriver(serviceName, dbEpList, _sourceDubboActuatorSuiteCollection,
                     new DubboServiceDriver.DubboServiceDriverConf()
                     {
@@ -170,8 +180,13 @@ namespace DubboNet.Clients
                         TripleMaxMessageBytes = _innerDubboDriverCollectionConf.TripleMaxMessageBytes,
                         TripleUseTls = _innerDubboDriverCollectionConf.TripleUseTls
                     });
-                //_dubboServiceDriverCollection.Add(serviceName, tempDubboServiceDriver);
-                _dubboServiceDriverCollection.TryAdd(serviceName, tempDubboServiceDriver);
+                // Construction may take long enough for the last interested caller to cancel.
+                if ((canCreate != null && !canCreate())
+                    || !_dubboServiceDriverCollection.TryAdd(serviceName, tempDubboServiceDriver))
+                {
+                    tempDubboServiceDriver.Dispose();
+                    return false;
+                }
                 while (_innerDubboDriverCollectionConf.MaintainServiceNum > 0 && _dubboServiceDriverCollection.Count > _innerDubboDriverCollectionConf.MaintainServiceNum)
                 {
                     //移除最不活跃的服务
@@ -189,6 +204,7 @@ namespace DubboNet.Clients
                     }
 
                 }
+                changed = true;
                 return true;
             }
         }

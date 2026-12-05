@@ -49,7 +49,7 @@ public sealed class ProviderSubscriptionLifetimeTest
         fixture.Backend.HasProvider = true;
         Assert.True(await fixture.Client.ReflushProviderAsync("missing.Service0"));
         Assert.True(fixture.Client.HasServiceDriver("missing.Service0"));
-        Assert.Equal(2, fixture.RoutingCount);
+        Assert.Equal(1, fixture.RoutingCount);
     }
 
     [Fact]
@@ -63,7 +63,7 @@ public sealed class ProviderSubscriptionLifetimeTest
 
         Assert.False(fixture.Client.HasServiceDriver("demo.First"));
         Assert.True(fixture.Client.HasServiceDriver("demo.Second"));
-        Assert.Equal(2, fixture.RoutingCount);
+        Assert.Equal(1, fixture.RoutingCount);
         int reads = fixture.Backend.Reads;
         await fixture.Registry.NotifyChangedAsync("/dubbo/demo.First/providers");
         Assert.Equal(reads, fixture.Backend.Reads);
@@ -71,10 +71,10 @@ public sealed class ProviderSubscriptionLifetimeTest
         fixture.Backend.HasProvider = false;
         await fixture.Registry.NotifyChangedAsync("/dubbo/demo.Second/providers");
         Assert.True(fixture.Backend.Reads > reads);
-        Assert.Equal(2, fixture.RoutingCount); // An empty but retained driver still needs recreation notifications.
+        Assert.Equal(1, fixture.RoutingCount); // An empty but retained driver still needs recreation notifications.
         fixture.Backend.HasProvider = true;
         Assert.True(await fixture.Client.ReflushProviderAsync("demo.Second"));
-        Assert.Equal(2, fixture.RoutingCount);
+        Assert.Equal(1, fixture.RoutingCount);
     }
 
     [Fact]
@@ -85,10 +85,10 @@ public sealed class ProviderSubscriptionLifetimeTest
             fixture.Client.GetServiceMethodsMetadataAsync("demo.Metadata"));
         Assert.True(fixture.Client.HasCachedMetadata("demo.Metadata"));
         Assert.False(fixture.Client.HasServiceDriver("demo.Metadata"));
-        Assert.Equal(2, fixture.RoutingCount);
+        Assert.Equal(1, fixture.RoutingCount);
 
         await fixture.Client.ReflushProviderAsync("demo.Unused");
-        Assert.Equal(2, fixture.RoutingCount);
+        Assert.Equal(1, fixture.RoutingCount);
     }
 
     [Fact]
@@ -122,7 +122,7 @@ public sealed class ProviderSubscriptionLifetimeTest
             new[] { "java.lang.String" }, new object[] { "hello" }), cancellation.Token);
         cancellation.Cancel();
         await cancelled.WaitAsync(TimeSpan.FromSeconds(5));
-        Assert.Equal(2, fixture.RoutingCount);
+        Assert.Equal(1, fixture.RoutingCount);
         fixture.Backend.Pause.SetResult(null!);
         await first.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Equal(0, fixture.RoutingCount);
@@ -133,28 +133,60 @@ public sealed class ProviderSubscriptionLifetimeTest
     {
         var backend = new Backend();
         WeakReference abandoned = CreateAbandonedClient(backend);
-        for (int i = 0; i < 5 && abandoned.IsAlive; i++)
-        {
-            GC.Collect();
-            GC.WaitForPendingFinalizers();
-            GC.Collect();
-        }
-        Assert.False(abandoned.IsAlive);
+        AssertClientCollected(abandoned);
         backend.Connected();
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task OutstandingNodeWatchesDoNotKeepAnAbandonedClientAlive(bool emptyDirectoryExists)
+    {
+        var backend = new Backend { EmptyProvidersDirectoryExists = emptyDirectoryExists };
+        WeakReference abandoned = CreateAbandonedClient(backend, lookupMissingProvider: true);
+        // Keep the SDK's watches alive even though the unused lookup cleared its local routes.
+        Assert.NotNull(backend.ExistenceWatcher);
+        Assert.Equal(emptyDirectoryExists, backend.ChildrenWatcher != null);
+        AssertClientCollected(abandoned);
+        int reads = backend.Reads;
+        await backend.EmitProviderChangeAsync("/dubbo/demo.Unused/providers");
+        Assert.Equal(reads, backend.Reads);
+    }
+
+    private static void AssertClientCollected(WeakReference abandoned)
+    {
+        try
+        {
+            for (int i = 0; i < 5 && abandoned.IsAlive; i++)
+            {
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+                GC.Collect();
+            }
+            Assert.False(abandoned.IsAlive);
+        }
+        finally
+        {
+            if (abandoned.Target is DubboClient remaining) remaining.Dispose();
+        }
+    }
+
     [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
-    private static WeakReference CreateAbandonedClient(Backend backend)
+    private static WeakReference CreateAbandonedClient(Backend backend, bool lookupMissingProvider = false)
     {
         var client = new DubboClient("127.0.0.1:1");
         var discovery = (ProviderDiscovery)typeof(DubboClient).GetField("_providerDiscovery",
             BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(client)!;
         var adapter = typeof(ProviderDiscovery).GetField("_adapter", BindingFlags.Instance | BindingFlags.NonPublic)!;
         ((IProviderRegistryAdapter)adapter.GetValue(discovery)!).Dispose();
-        // Retain the real client through an adapter callback, just as the production
-        // connection watcher does, and keep the shared connection alive in the test.
-        adapter.SetValue(discovery, new ZooKeeperProviderRegistry(backend, "/dubbo/", new PassiveWatcher(),
-            () => GC.KeepAlive(client)));
+        var registry = new ZooKeeperProviderRegistry(backend, "/dubbo/", new DubboClientZookeeperWatcher(client), () => { });
+        adapter.SetValue(discovery, registry);
+        if (lookupMissingProvider)
+        {
+            Assert.False(client.ReflushProviderAsync("demo.Unused").GetAwaiter().GetResult());
+            Assert.Empty((IDictionary)typeof(ZooKeeperProviderRegistry).GetField("_watchers",
+                BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(registry)!);
+        }
         return new WeakReference(client);
     }
 
@@ -199,11 +231,28 @@ public sealed class ProviderSubscriptionLifetimeTest
         await cleanup.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.IsType<DubboMetadataException>(await metadataResult.Task.WaitAsync(TimeSpan.FromSeconds(5)));
         Assert.True(fixture.Client.HasCachedMetadata("demo.MetadataRace"));
-        Assert.Equal(2, fixture.RoutingCount);
+        Assert.Equal(1, fixture.RoutingCount);
         fixture.Backend.HasProvider = true;
         int reads = fixture.Backend.Reads;
         await fixture.Registry.NotifyChangedAsync("/dubbo/demo.MetadataRace/providers");
         Assert.True(fixture.Backend.Reads > reads);
+    }
+
+    [Fact]
+    public async Task MetadataLookupEvaluatesDiscoveryOutsideSubscriptionCleanupLock()
+    {
+        using var fixture = new ClientFixture();
+        var cleanupLock = typeof(DubboClient).GetField("_providerSnapshotSequences",
+            BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(fixture.Client)!;
+        bool heldDuringRead = false;
+        fixture.Backend.BeforeExists = () => heldDuringRead |= Monitor.IsEntered(cleanupLock);
+
+        await Assert.ThrowsAsync<DubboMetadataException>(() =>
+            fixture.Client.GetServiceMethodsMetadataAsync("demo.Metadata"));
+
+        Assert.Equal(1, fixture.Backend.Reads);
+        Assert.False(heldDuringRead,
+            "The discovery factory can invoke recovery inline and must run outside the cleanup lock.");
     }
 
     private sealed class CleanupGate : IProviderRegistryAdapter, IProviderRegistrySubscriptionCleanup
@@ -260,33 +309,50 @@ public sealed class ProviderSubscriptionLifetimeTest
         public event Action<WatchedEvent>? ConnectionStateChanged;
         internal bool Unavailable { get; set; }
         internal bool HasProvider { get; set; }
+        internal bool EmptyProvidersDirectoryExists { get; init; }
+        internal Watcher? ExistenceWatcher { get; private set; }
+        internal Watcher? ChildrenWatcher { get; private set; }
         internal int Reads { get; private set; }
+        internal Action? BeforeExists { get; set; }
         internal TaskCompletionSource<Stat>? Pause { get; set; }
         internal TaskCompletionSource<bool> Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public async Task<Stat> ExistsAsync(string path, int retryTime, Watcher? watcher = null)
         {
             Reads++;
+            BeforeExists?.Invoke();
             if (Unavailable) throw new IOException("registry temporarily unavailable");
+            ExistenceWatcher = watcher;
             if (Pause != null)
             {
                 Started.TrySetResult(true);
                 return await Pause.Task;
             }
-            return HasProvider ? new Stat(1, 2, 3, 4, 5, 6, 7, 8, 9, 1, 11) : null!;
+            return HasProvider || EmptyProvidersDirectoryExists
+                ? new Stat(1, 2, 3, 4, 5, 6, 7, 8, 9, HasProvider ? 1 : 0, 11)
+                : null!;
         }
-        public Task<IReadOnlyList<string>> GetChildrenAsync(string path, int retryTime, Watcher watcher) =>
-            Task.FromResult<IReadOnlyList<string>>(HasProvider
+        public Task<IReadOnlyList<string>> GetChildrenAsync(string path, int retryTime, Watcher watcher)
+        {
+            ChildrenWatcher = watcher;
+            return Task.FromResult<IReadOnlyList<string>>(HasProvider
                 ? new[] { Uri.EscapeDataString($"tri://127.0.0.1:12345/{path.Split('/')[2]}") }
                 : Array.Empty<string>());
-        internal void Connected()
+        }
+        internal Task EmitProviderChangeAsync(string path) => ChildrenWatcher != null
+            ? ChildrenWatcher.process(CreateEvent(Watcher.Event.EventType.NodeChildrenChanged, path))
+            : ExistenceWatcher!.process(CreateEvent(Watcher.Event.EventType.NodeCreated, path));
+
+        internal void Connected() => ConnectionStateChanged?.Invoke(CreateEvent(Watcher.Event.EventType.None, null));
+
+        private static WatchedEvent CreateEvent(Watcher.Event.EventType type, string? path)
         {
             var constructor = typeof(WatchedEvent).GetConstructors(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)
                 .Single(c => c.GetParameters().Length == 3);
             object?[] args = constructor.GetParameters().Select(p =>
-                p.ParameterType == typeof(Watcher.Event.EventType) ? (object)Watcher.Event.EventType.None :
+                p.ParameterType == typeof(Watcher.Event.EventType) ? (object)type :
                 p.ParameterType == typeof(Watcher.Event.KeeperState) ? Watcher.Event.KeeperState.SyncConnected :
-                null).ToArray();
-            ConnectionStateChanged?.Invoke((WatchedEvent)constructor.Invoke(args));
+                path).ToArray();
+            return (WatchedEvent)constructor.Invoke(args);
         }
     }
 }

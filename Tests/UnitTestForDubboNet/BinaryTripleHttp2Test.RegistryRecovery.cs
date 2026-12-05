@@ -93,6 +93,7 @@ public partial class BinaryTripleHttp2Test
         ProviderRegistrySnapshot oldSnapshot = await lookup.WaitAsync(TimeSpan.FromSeconds(5));
         // Hold the first caller's application until the notification callback finishes.
         await fixture.WaitForRefreshAsync();
+        Assert.Equal(!removed, fixture.Client.HasServiceDriver("demo.Service"));
         Assert.False(application.Apply(oldSnapshot));
 
         if (removed)
@@ -324,6 +325,85 @@ public partial class BinaryTripleHttp2Test
         }
     }
 
+    [Fact]
+    public async Task NotificationCannotCreateADriverAfterTheOnlyBusinessLookupIsCancelled()
+    {
+        const string service = "demo.Service";
+        const string retainedService = "demo.Retained";
+        TimeSpan deadline = TimeSpan.FromSeconds(5);
+        using var fixture = new RegistryRecoveryClient(12345, maintainServiceNum: 1);
+        Assert.True(fixture.Drivers.AddDubboServiceDriver(retainedService, new List<DubboServiceEndPointInfo>()));
+        var retained = Assert.Single(fixture.Drivers.Cast<DubboServiceDriver>());
+        typeof(DubboServiceDriver).GetField("_lastActivateTicks", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .SetValue(retained, 1L);
+
+        // Hold the initial result after removing its shared lookup but before the business
+        // caller can apply it. The notification can now start a genuinely fresh read.
+        var readyForNotification = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseInitialLookup = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var discovery = typeof(DubboClient).GetField("_providerDiscovery", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .GetValue(fixture.Client)!;
+        typeof(ProviderDiscovery).GetField("_onLookupCompleted", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .SetValue(discovery, (Action<string>)(_ =>
+            {
+                if (readyForNotification.TrySetResult())
+                    releaseInitialLookup.Task.WaitAsync(TimeSpan.FromSeconds(10)).GetAwaiter().GetResult();
+            }));
+
+        RegistryRead initial = fixture.Registry.PauseNextRead();
+        using var cancel = new CancellationTokenSource();
+        Task<DubboRequestResult> query = fixture.Client.QueryAsync(BinaryTripleTransportTest.Invocation, cancel.Token);
+        RegistryRead? notificationRead = null;
+        Task? notification = null;
+        try
+        {
+            await initial.Started.Task.WaitAsync(deadline);
+            notificationRead = fixture.Registry.PauseNextRead();
+            initial.Complete();
+            await readyForNotification.Task.WaitAsync(deadline);
+            notification = fixture.Registry.NotifyAsync();
+            await notificationRead.Started.Task.WaitAsync(deadline);
+
+            cancel.Cancel();
+            var result = await query.WaitAsync(deadline);
+            Assert.False(result.QuerySuccess);
+            Assert.Contains("canceled by caller", result.ErrorMeaasge);
+            Assert.False(fixture.Client.HasServiceDriver(service));
+        }
+        finally
+        {
+            cancel.Cancel();
+            initial.Complete();
+            releaseInitialLookup.TrySetResult();
+            notificationRead?.Complete();
+            if (notification != null) await notification.WaitAsync(deadline);
+        }
+
+        await fixture.WaitForRefreshAsync();
+        Assert.False(fixture.Client.HasServiceDriver(service));
+        Assert.Same(retained, Assert.Single(fixture.Drivers.Cast<DubboServiceDriver>()));
+        Assert.Empty(fixture.SnapshotApplications);
+    }
+
+    [Fact]
+    public async Task ACancelledCallerCanPublishTheNewerSnapshotForAnotherCaller()
+    {
+        const string service = "demo.Service";
+        using var fixture = new RegistryRecoveryClient(12345);
+        using var waiting = fixture.BeginApplication(service);
+        var older = await fixture.DiscoverAsync(service);
+        fixture.Registry.SetProvider(12346);
+        using var cancellation = new CancellationTokenSource();
+        using var completing = fixture.BeginApplication(service, cancellation.Token);
+        var newer = await fixture.DiscoverAsync(service);
+        cancellation.Cancel();
+
+        Assert.True(completing.Apply(newer));
+        Assert.False(waiting.Apply(older));
+        var driver = Assert.Single(fixture.Drivers.Cast<DubboServiceDriver>());
+        Assert.Equal(12346, Assert.Single(driver.InnerActuatorSuites.Values).EndPoint.Port);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -374,14 +454,16 @@ public partial class BinaryTripleHttp2Test
     {
         private readonly RegistryRecoveryClient _fixture;
         private readonly string _service;
+        private readonly CancellationToken _cancellation;
         internal object State { get; }
         private bool _disposed;
-        internal SnapshotApplication(RegistryRecoveryClient fixture, string service)
+        internal SnapshotApplication(RegistryRecoveryClient fixture, string service, CancellationToken cancellation)
         {
             _fixture = fixture;
             _service = service;
+            _cancellation = cancellation;
             State = typeof(DubboClient).GetMethod("BeginProviderSnapshotApplication",
-                BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(fixture.Client, new object[] { service })!;
+                BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(fixture.Client, new object[] { service, cancellation })!;
         }
         internal bool Apply(ProviderRegistrySnapshot snapshot) => (bool)typeof(DubboClient)
             .GetMethod("TryApplyProviderSnapshot", BindingFlags.Instance | BindingFlags.NonPublic)!
@@ -393,7 +475,7 @@ public partial class BinaryTripleHttp2Test
             if (_disposed) return;
             _disposed = true;
             typeof(DubboClient).GetMethod("EndProviderSnapshotApplication",
-                BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(_fixture.Client, new[] { _service, State });
+                BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(_fixture.Client, new[] { _service, State, _cancellation });
         }
     }
 
@@ -403,13 +485,15 @@ public partial class BinaryTripleHttp2Test
         internal DubboClient Client { get; }
         internal ControlledRegistry Registry { get; } = new();
 
-        internal RegistryRecoveryClient(int port, TripleWireMode wireMode = TripleWireMode.Hessian2Wrapper)
+        internal RegistryRecoveryClient(int port, TripleWireMode wireMode = TripleWireMode.Hessian2Wrapper,
+            int maintainServiceNum = 20)
         {
             Registry.SetProvider(port);
             Client = new DubboClient("127.0.0.1:1", new DubboClient.DubboClientConf
             {
                 TripleWireMode = wireMode,
-                DubboRequestTimeout = 5000
+                DubboRequestTimeout = 5000,
+                MaintainServiceNum = maintainServiceNum
             });
             // Only the external registry is replaced; all routing and HTTP/2 dispatch is real.
             FieldInfo field = typeof(DubboClient).GetField("_providerDiscovery",
@@ -433,7 +517,8 @@ public partial class BinaryTripleHttp2Test
             }, new ProviderRegistryRetryPolicy(delayAsync: _ => Task.CompletedTask, nextJitter: () => 0.5)));
         }
 
-        internal SnapshotApplication BeginApplication(string service) => new(this, service);
+        internal SnapshotApplication BeginApplication(string service, CancellationToken cancellation = default) =>
+            new(this, service, cancellation);
         internal Task<ProviderRegistrySnapshot> DiscoverAsync(string service) => ((ProviderDiscovery)
             typeof(DubboClient).GetField("_providerDiscovery", BindingFlags.Instance | BindingFlags.NonPublic)!
                 .GetValue(Client)!).GetProviderEndPointsAsync(service);

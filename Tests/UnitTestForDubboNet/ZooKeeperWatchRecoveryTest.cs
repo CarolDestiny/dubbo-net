@@ -18,6 +18,7 @@
 using DubboNet.Registry;
 using org.apache.zookeeper;
 using org.apache.zookeeper.data;
+using System.Threading.Channels;
 
 namespace UnitTestForDubboNet;
 
@@ -33,10 +34,10 @@ public sealed class ZooKeeperWatchRecoveryTest
     public async Task ConsumedWatchIsRearmedAfterATransientRefreshFailure(string failure)
     {
         var backend = new OneShotZooKeeper();
-        ProviderRegistrySnapshot? refreshed = null;
+        var refreshes = Channel.CreateUnbounded<ProviderRegistrySnapshot>();
         ProviderDiscovery? discovery = null;
         discovery = ProviderDiscovery.ForZooKeeper(backend, "/dubbo/", new ConnectionWatcher(), () => { },
-            async service => refreshed = await discovery!.GetProviderEndPointsAsync(service),
+            async service => refreshes.Writer.TryWrite(await discovery!.GetProviderEndPointsAsync(service)),
             new ProviderRegistryRetryPolicy(maxAttempts: 1));
         using (discovery)
         {
@@ -46,13 +47,14 @@ public sealed class ZooKeeperWatchRecoveryTest
             backend.Children.Add(Uri.EscapeDataString("tri://127.0.0.1:23456/demo.Service"));
             backend.Failure = failure;
             await backend.EmitChildrenAsync();
-            Assert.Equal(ProviderRegistrySnapshotState.Available, refreshed!.State);
+            var refreshed = await NextRefreshAsync(refreshes);
+            Assert.Equal(ProviderRegistrySnapshotState.Available, refreshed.State);
             Assert.Equal(23456, Assert.Single(refreshed.EndPoints).EndPoint.Port);
             Assert.True(backend.HasChildrenWatch);
 
             backend.Children.Clear();
             await backend.EmitChildrenAsync();
-            Assert.Equal(ProviderRegistrySnapshotState.Empty, refreshed.State);
+            Assert.Equal(ProviderRegistrySnapshotState.Empty, (await NextRefreshAsync(refreshes)).State);
             Assert.True(backend.HasChildrenWatch);
         }
     }
@@ -64,15 +66,10 @@ public sealed class ZooKeeperWatchRecoveryTest
     {
         var backend = new OneShotZooKeeper();
         var connections = new ConnectionWatcher();
-        ProviderRegistrySnapshot? refreshed = null;
-        var recovered = new TaskCompletionSource<ProviderRegistrySnapshot>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var refreshes = Channel.CreateUnbounded<ProviderRegistrySnapshot>();
         ProviderDiscovery? discovery = null;
         discovery = ProviderDiscovery.ForZooKeeper(backend, "/dubbo/", connections, () => { },
-            async service =>
-            {
-                refreshed = await discovery!.GetProviderEndPointsAsync(service);
-                if (refreshed.State == ProviderRegistrySnapshotState.Empty) recovered.TrySetResult(refreshed);
-            },
+            async service => refreshes.Writer.TryWrite(await discovery!.GetProviderEndPointsAsync(service)),
             new ProviderRegistryRetryPolicy(maxAttempts: 1));
         using (discovery)
         {
@@ -80,14 +77,13 @@ public sealed class ZooKeeperWatchRecoveryTest
             backend.IsConnected = !disconnected;
             backend.ExistsFailures = disconnected ? 0 : 2; // lookup and best-effort repair both fail
             await backend.EmitChildrenAsync();
-            Assert.Equal(ProviderRegistrySnapshotState.Unavailable, refreshed!.State);
+            Assert.Equal(ProviderRegistrySnapshotState.Unavailable, (await NextRefreshAsync(refreshes)).State);
             Assert.False(backend.HasChildrenWatch);
 
             backend.IsConnected = true;
             backend.Children.Clear();
             backend.NotifyConnected(); // no node watch remains to deliver this event
-            Assert.Equal(ProviderRegistrySnapshotState.Empty,
-                (await recovered.Task.WaitAsync(TimeSpan.FromSeconds(5))).State);
+            Assert.Equal(ProviderRegistrySnapshotState.Empty, (await NextRefreshAsync(refreshes)).State);
             Assert.Equal(1, backend.ConnectionListeners);
             Assert.True(backend.HasChildrenWatch);
         }
@@ -99,15 +95,51 @@ public sealed class ZooKeeperWatchRecoveryTest
     {
         var backend = new OneShotZooKeeper { ExistsFailures = 1 };
         int notifications = 0;
-        var registry = new ZooKeeperProviderRegistry(backend, "/dubbo/", new ConnectionWatcher(), () => { });
+        var notified = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var registry = new ZooKeeperProviderRegistry(backend, "/dubbo/", new ConnectionWatcher(), () => { });
         Assert.Equal(ProviderRegistrySnapshotState.Available,
-            (await registry.GetSnapshotAsync(Service, _ => { notifications++; return Task.CompletedTask; })).State);
+            (await registry.GetSnapshotAsync(Service, _ =>
+            {
+                notifications++;
+                notified.TrySetResult();
+                return Task.CompletedTask;
+            })).State);
+        Watcher sdkWatcher = Assert.IsAssignableFrom<Watcher>(backend.ChildrenWatcher);
         await backend.EmitChildrenAsync();
-        Assert.Equal(1, notifications);
-        await registry.process(null!);
+        await notified.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await sdkWatcher.process(null!);
         registry.Dispose();
-        await registry.process(Event(Watcher.Event.EventType.NodeChildrenChanged, ProviderPath));
+        await sdkWatcher.process(Event(Watcher.Event.EventType.NodeChildrenChanged, ProviderPath));
         Assert.Equal(1, notifications);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SdkCallbackReturnsWithoutWaitingForWatchWork(bool sessionExpired)
+    {
+        var backend = new OneShotZooKeeper { HasProviderDirectory = false };
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        async Task WorkAsync()
+        {
+            started.TrySetResult();
+            await release.Task;
+        }
+        using var registry = new ZooKeeperProviderRegistry(backend, "/dubbo/",
+            new ConnectionWatcher { Handler = WorkAsync }, () => { });
+        Assert.Equal(ProviderRegistrySnapshotState.Empty, (await registry.GetSnapshotAsync(Service, _ => WorkAsync())).State);
+        var sdkWatcher = Assert.IsAssignableFrom<Watcher>(backend.ExistenceWatcher);
+        var change = sessionExpired
+            ? Event(Watcher.Event.EventType.None, null, Watcher.Event.KeeperState.Expired)
+            : Event(Watcher.Event.EventType.NodeCreated, ProviderPath);
+        Task callback = sdkWatcher.process(change);
+        try
+        {
+            await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.True(callback.IsCompletedSuccessfully);
+        }
+        finally { release.TrySetResult(); }
     }
 
     [Fact]
@@ -136,10 +168,10 @@ public sealed class ZooKeeperWatchRecoveryTest
     public async Task PermissionFailureRetainsRecoveryAfterAccessRestored(bool duringRepair)
     {
         var backend = new OneShotZooKeeper();
-        ProviderRegistrySnapshot? refreshed = null;
+        var refreshes = Channel.CreateUnbounded<ProviderRegistrySnapshot>();
         ProviderDiscovery? discovery = null;
         using (discovery = ProviderDiscovery.ForZooKeeper(backend, "/dubbo/", new ConnectionWatcher(), () => { },
-            async service => refreshed = await discovery!.GetProviderEndPointsAsync(service),
+            async service => refreshes.Writer.TryWrite(await discovery!.GetProviderEndPointsAsync(service)),
             new ProviderRegistryRetryPolicy(maxAttempts: 1)))
         {
             Assert.Equal(ProviderRegistrySnapshotState.Available,
@@ -147,15 +179,19 @@ public sealed class ZooKeeperWatchRecoveryTest
             backend.ExistsFailures = duringRepair ? 1 : 0;
             backend.Failure = "children-noauth";
             await backend.EmitChildrenAsync();
-            Assert.Equal(ProviderRegistrySnapshotState.PermissionDenied, refreshed!.State);
+            Assert.Equal(ProviderRegistrySnapshotState.PermissionDenied, (await NextRefreshAsync(refreshes)).State);
             Assert.False(backend.HasChildrenWatch);
             backend.NotifyConnected();
-            Assert.Equal(ProviderRegistrySnapshotState.Available, refreshed.State);
+            Assert.Equal(ProviderRegistrySnapshotState.Available, (await NextRefreshAsync(refreshes)).State);
             Assert.True(backend.HasChildrenWatch);
         }
     }
 
-    private static WatchedEvent Event(Watcher.Event.EventType type, string? path)
+    private static Task<ProviderRegistrySnapshot> NextRefreshAsync(Channel<ProviderRegistrySnapshot> refreshes) =>
+        refreshes.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+
+    private static WatchedEvent Event(Watcher.Event.EventType type, string? path,
+        Watcher.Event.KeeperState state = Watcher.Event.KeeperState.SyncConnected)
     {
         // ZooKeeperNetEx keeps its event constructors internal.
         var constructor = typeof(WatchedEvent).GetConstructors(
@@ -163,7 +199,7 @@ public sealed class ZooKeeperWatchRecoveryTest
             .Single(c => c.GetParameters().Length == 3);
         object?[] args = constructor.GetParameters().Select(p =>
             p.ParameterType == typeof(Watcher.Event.EventType) ? (object)type :
-            p.ParameterType == typeof(Watcher.Event.KeeperState) ? Watcher.Event.KeeperState.SyncConnected :
+            p.ParameterType == typeof(Watcher.Event.KeeperState) ? state :
             (object?)path).ToArray();
         return (WatchedEvent)constructor.Invoke(args);
     }
@@ -171,7 +207,8 @@ public sealed class ZooKeeperWatchRecoveryTest
     private sealed class ConnectionWatcher : Watcher
     {
         internal int Events { get; private set; }
-        public override Task process(WatchedEvent @event) { Events++; return Task.CompletedTask; }
+        internal Func<Task>? Handler { get; init; }
+        public override Task process(WatchedEvent @event) { Events++; return Handler?.Invoke() ?? Task.CompletedTask; }
     }
 
     private sealed class OneShotZooKeeper : IProviderZooKeeper, IProviderZooKeeperConnectionEvents
@@ -186,6 +223,8 @@ public sealed class ZooKeeperWatchRecoveryTest
         {
             Uri.EscapeDataString("tri://127.0.0.1:12345/demo.Service?group=demo&version=1.0.0")
         };
+        internal bool HasProviderDirectory { get; init; } = true;
+        internal Watcher? ExistenceWatcher { get; private set; }
         internal Watcher? ChildrenWatcher { get; private set; }
         internal bool HasChildrenWatch => ChildrenWatcher != null;
         public Task<Stat> ExistsAsync(string path, int retryTime, Watcher? watcher = null)
@@ -193,7 +232,8 @@ public sealed class ZooKeeperWatchRecoveryTest
             Assert.Equal(0, retryTime);
             if (Failure == "exists") { Failure = null; throw new IOException("transient exists failure"); }
             if (ExistsFailures > 0) { ExistsFailures--; throw new IOException("transient exists failure"); }
-            return Task.FromResult(IsConnected
+            ExistenceWatcher = watcher;
+            return Task.FromResult(IsConnected && HasProviderDirectory
                 ? new Stat(1, 2, 3, 4, 5, 6, 7, 8, 9, Children.Count, 11) : null!);
         }
         public Task<IReadOnlyList<string>> GetChildrenAsync(string path, int retryTime, Watcher watcher)

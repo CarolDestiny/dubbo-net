@@ -118,6 +118,27 @@ namespace UnitTestForDubboNet
         }
 
         [Fact]
+        public async Task ServicePathMistakeDoesNotOverwriteOrReleaseAnotherServicesWatch()
+        {
+            const string service = "com.foo.Service";
+            const string providerPath = "/apps/com.foo.Service/providers";
+            var backend = new FakeProviderZooKeeper();
+            using var registry = new ZooKeeperProviderRegistry(backend, "/apps/",
+                new DubboClientZookeeperWatcher(null!), () => { });
+            int notifications = 0;
+            await registry.GetSnapshotAsync(service, _ => { notifications++; return Task.CompletedTask; });
+
+            string mistakenService = service + "/providers";
+            var rejected = await registry.GetSnapshotAsync(mistakenService, _ => Task.CompletedTask);
+            registry.ReleaseService(mistakenService);
+            await registry.NotifyChangedAsync(providerPath);
+
+            Assert.Equal(ProviderRegistrySnapshotState.InvalidRequest, rejected.State);
+            Assert.Equal(new[] { providerPath }, backend.ExistenceWatchPaths);
+            Assert.Equal(1, notifications);
+        }
+
+        [Fact]
         public async Task SdkLocalArgumentErrorsAreNotRetryable()
         {
             var backend = new FakeProviderZooKeeper();

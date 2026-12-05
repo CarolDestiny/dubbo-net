@@ -255,8 +255,11 @@ namespace DubboNet.Clients
         {
             internal long LatestSequence;
             internal int Readers;
+            // Background refreshes participate in ordering but never count as business interest.
+            internal List<CancellationToken> BusinessCallers;
         }
 
+        private static readonly Func<bool> NeverCreateDriver = () => false;
         private readonly Dictionary<string, ProviderSnapshotApplication> _providerSnapshotSequences =
             new Dictionary<string, ProviderSnapshotApplication>(StringComparer.Ordinal);
 
@@ -1195,7 +1198,7 @@ namespace DubboNet.Clients
                 {
                     try
                     {
-                        await ReflushProviderAsync(driver.ServiceName).ConfigureAwait(false);
+                        await ReflushProviderAsync(driver.ServiceName, backgroundRefresh: true).ConfigureAwait(false);
                     }
                     catch (Exception error) when (!IsDisposed)
                     {
@@ -1214,10 +1217,12 @@ namespace DubboNet.Clients
         /// EN: Refreshes provider endpoints for a service.
         /// </summary>
         /// <param name="serviceName"></param>
+        /// <param name="backgroundRefresh">是否由通知或重连触发。EN: Whether a notification or reconnect triggered the refresh.</param>
         /// <returns></returns>
-        internal async Task<bool> ReflushProviderAsync(string serviceName)
+        internal async Task<bool> ReflushProviderAsync(string serviceName, bool backgroundRefresh = false)
         {
-            var discovery = await DiscoverAndApplyProvidersAsync(serviceName).ConfigureAwait(false);
+            var discovery = await DiscoverAndApplyProvidersAsync(serviceName,
+                backgroundRefresh ? (CancellationToken?)null : CancellationToken.None).ConfigureAwait(false);
             ProviderRegistrySnapshot providerSnapshot = discovery.Snapshot;
             if (discovery.Applied && !providerSnapshot.IsUsable)
             {
@@ -1232,24 +1237,26 @@ namespace DubboNet.Clients
         }
 
         private async Task<(ProviderRegistrySnapshot Snapshot, bool Applied, bool Changed)>
-            DiscoverAndApplyProvidersAsync(string serviceName, CancellationToken cancellationToken = default)
+            DiscoverAndApplyProvidersAsync(string serviceName, CancellationToken? businessCancellation)
         {
-            ProviderSnapshotApplication application = BeginProviderSnapshotApplication(serviceName);
+            CancellationToken cancellationToken = businessCancellation.GetValueOrDefault();
+            cancellationToken.ThrowIfCancellationRequested();
+            ProviderSnapshotApplication application = BeginProviderSnapshotApplication(serviceName, businessCancellation);
             try
             {
                 ProviderRegistrySnapshot snapshot = await DiscoverProvidersAsync(serviceName)
                     .WaitAsync(cancellationToken).ConfigureAwait(false);
-                cancellationToken.ThrowIfCancellationRequested();
                 bool applied = TryApplyProviderSnapshot(serviceName, snapshot, application, out bool changed);
+                cancellationToken.ThrowIfCancellationRequested();
                 return (snapshot, applied, changed);
             }
             finally
             {
-                EndProviderSnapshotApplication(serviceName, application);
+                EndProviderSnapshotApplication(serviceName, application, businessCancellation);
             }
         }
 
-        private ProviderSnapshotApplication BeginProviderSnapshotApplication(string serviceName)
+        private ProviderSnapshotApplication BeginProviderSnapshotApplication(string serviceName, CancellationToken? businessCancellation)
         {
             ProviderSnapshotApplication application;
             lock (_providerSnapshotSequences)
@@ -1261,18 +1268,36 @@ namespace DubboNet.Clients
                     _providerSnapshotSequences.Add(serviceName, application);
                 }
                 application.Readers++;
+                if (businessCancellation.HasValue)
+                {
+                    application.BusinessCallers ??= new List<CancellationToken>();
+                    application.BusinessCallers.Add(businessCancellation.Value);
+                }
             }
             return application;
         }
 
-        private void EndProviderSnapshotApplication(string serviceName, ProviderSnapshotApplication application)
+        private void EndProviderSnapshotApplication(string serviceName, ProviderSnapshotApplication application,
+            CancellationToken? businessCancellation)
         {
             lock (_providerSnapshotSequences)
             {
+                if (businessCancellation.HasValue)
+                    application.BusinessCallers.Remove(businessCancellation.Value);
                 // No older application can arrive once every overlapping caller is done.
                 if (--application.Readers == 0)
                     _providerSnapshotSequences.Remove(serviceName);
                 ReleaseUnusedProviderSubscription(serviceName);
+            }
+        }
+
+        private bool HasPendingBusinessApplication(string serviceName)
+        {
+            lock (_providerSnapshotSequences)
+            {
+                return _providerSnapshotSequences.TryGetValue(serviceName, out var application)
+                    && application.BusinessCallers != null
+                    && application.BusinessCallers.Exists(token => !token.IsCancellationRequested);
             }
         }
 
@@ -1306,14 +1331,22 @@ namespace DubboNet.Clients
                 // discard an overlapping usable snapshot that has yet to be applied.
                 if (!snapshot.IsUsable)
                     return true;
-                application.LatestSequence = snapshot.DiscoverySequence;
                 if (snapshot.State == ProviderRegistrySnapshotState.Available)
+                {
+                    // A usable result is shared, even if the caller applying it has cancelled.
+                    // A rejected insertion must not advance the application watermark.
+                    if (!_dubboDriverCollection.TryApplyDubboServiceDriver(
+                        serviceName, new List<DubboServiceEndPointInfo>(snapshot.EndPoints),
+                        () => HasPendingBusinessApplication(serviceName), out changed))
+                        return false;
+                }
+                else
+                {
                     changed = _dubboDriverCollection.AddDubboServiceDriver(
-                        serviceName, new List<DubboServiceEndPointInfo>(snapshot.EndPoints));
-                else if (snapshot.State == ProviderRegistrySnapshotState.Empty
-                    && _dubboDriverCollection.HasServiceDriver(serviceName))
-                    changed = _dubboDriverCollection.AddDubboServiceDriver(
-                        serviceName, new List<DubboServiceEndPointInfo>());
+                        serviceName, new List<DubboServiceEndPointInfo>(), NeverCreateDriver);
+                }
+                // An Empty result is authoritative even when there's no driver to clear.
+                application.LatestSequence = snapshot.DiscoverySequence;
                 return true;
             }
         }
@@ -1327,15 +1360,17 @@ namespace DubboNet.Clients
         private async Task<IReadOnlyList<DubboServiceEndPointInfo>>
             GetProviderEndPointsForMetadataAsync(string serviceName)
         {
-            Task<ProviderRegistrySnapshot> lookup;
+            Lazy<Task<ProviderRegistrySnapshot>> lookup;
             lock (_providerSnapshotSequences)
             {
-                // The metadata manager creates its cache entry before resolving providers.
-                // Starting under the cleanup guard ensures an earlier release finishes
-                // before we register; subsequent releases observe the cache interest.
-                lookup = DiscoverProvidersAsync(serviceName);
+                ThrowIfDisposed();
+                // An earlier cleanup must finish before registration. Later cleanup
+                // sees the pending lookup or the metadata manager's cache entry.
+                lookup = _providerDiscovery.RegisterLookup(serviceName);
             }
-            ProviderRegistrySnapshot result = await lookup.ConfigureAwait(false);
+            // Lazy.Value can wait for another caller or invoke recovery inline.
+            ProviderRegistrySnapshot result = await _providerDiscovery.CompleteLookupAsync(serviceName, lookup)
+                .ConfigureAwait(false);
             if (result.State != ProviderRegistrySnapshotState.Available || result.EndPoints.Count == 0)
             {
                 throw new DubboMetadataException(
@@ -1350,15 +1385,11 @@ namespace DubboNet.Clients
             {
                 return;
             }
-            bool hasPendingApplication;
-            lock (_providerSnapshotSequences)
-                hasPendingApplication = _providerSnapshotSequences.ContainsKey(serviceName);
-            // The initial read can finish before its caller creates the driver.
-            // Refresh in that window too, so the notification advances the same
-            // sequence watermark and prevents the older snapshot from being installed.
-            if (hasPendingApplication || HasServiceDriver(serviceName))
+            // A first business discovery may not have created a driver yet. A
+            // notification still supersedes its snapshot, but doesn't own that interest.
+            if (HasPendingBusinessApplication(serviceName) || HasServiceDriver(serviceName))
             {
-                await ReflushProviderAsync(serviceName).ConfigureAwait(false);
+                await ReflushProviderAsync(serviceName, backgroundRefresh: true).ConfigureAwait(false);
             }
             else if (HasCachedMetadata(serviceName))
             {

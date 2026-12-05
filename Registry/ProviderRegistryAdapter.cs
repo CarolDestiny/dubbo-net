@@ -24,6 +24,7 @@ using org.apache.zookeeper.data;
 using System;
 using System.Collections.Generic;
 using System.Net;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace DubboNet.Registry
@@ -132,8 +133,24 @@ namespace DubboNet.Registry
         Task NotifyChangedAsync(string path);
     }
 
-    internal sealed class ZooKeeperProviderRegistry : Watcher, IProviderRegistryAdapter, IProviderChangeWatch, IProviderRegistrySubscriptionCleanup
+    internal sealed class ZooKeeperProviderRegistry : IProviderRegistryAdapter, IProviderRegistrySubscriptionCleanup
     {
+        // ZooKeeperNetEx may keep a one-shot watch even after local routing has
+        // been released. Reuse one forwarding watcher without rooting the adapter.
+        private sealed class WeakNodeWatcher : Watcher, IProviderChangeWatch
+        {
+            private readonly WeakReference<ZooKeeperProviderRegistry> _owner;
+
+            internal WeakNodeWatcher(ZooKeeperProviderRegistry owner) =>
+                _owner = new WeakReference<ZooKeeperProviderRegistry>(owner);
+
+            public override Task process(WatchedEvent change) =>
+                _owner.TryGetTarget(out var owner) ? owner.ProcessWatchEventAsync(change) : Task.CompletedTask;
+
+            public Task NotifyChangedAsync(string path) =>
+                _owner.TryGetTarget(out var owner) ? owner.NotifyChangedAsync(path) : Task.CompletedTask;
+        }
+
         private sealed class WatchRegistration
         {
             internal string ServiceName { get; set; }
@@ -164,6 +181,7 @@ namespace DubboNet.Registry
         }
 
         private readonly ConnectionObserver _connectionObserver;
+        private readonly Watcher _nodeWatcher;
         private readonly IProviderZooKeeper _zookeeper;
         private readonly string _rootPath;
         private readonly Watcher _connectionWatcher;
@@ -172,6 +190,7 @@ namespace DubboNet.Registry
         private readonly Dictionary<string, WatchRegistration> _watchers =
             new Dictionary<string, WatchRegistration>(StringComparer.Ordinal);
         private readonly HashSet<string> _pendingWatchRecovery = new HashSet<string>(StringComparer.Ordinal);
+        private Task _watchWork = Task.CompletedTask;
         private bool _disposed;
 
         internal ZooKeeperProviderRegistry(
@@ -184,41 +203,64 @@ namespace DubboNet.Registry
             _rootPath = rootPath ?? throw new ArgumentNullException(nameof(rootPath));
             _connectionWatcher = connectionWatcher ?? throw new ArgumentNullException(nameof(connectionWatcher));
             _onRegistryRecovered = onRegistryRecovered ?? throw new ArgumentNullException(nameof(onRegistryRecovered));
+            _nodeWatcher = new WeakNodeWatcher(this);
             if (_zookeeper is IProviderZooKeeperConnectionEvents connectionEvents)
                 _connectionObserver = new ConnectionObserver(this, connectionEvents);
         }
 
-        public override Task process(WatchedEvent @event)
+        private Task ProcessWatchEventAsync(WatchedEvent @event)
         {
             if (@event == null) return Task.CompletedTask;
+            if (@event.getState() == Watcher.Event.KeeperState.SyncConnected
+                && (@event.get_Type() == Watcher.Event.EventType.NodeChildrenChanged
+                    || @event.get_Type() == Watcher.Event.EventType.NodeDeleted
+                    || @event.get_Type() == Watcher.Event.EventType.NodeCreated))
+            {
+                QueueWatchWork(() => NotifyChangedAsync(@event.getPath()));
+            }
+            else
+            {
+                QueueWatchWork(() => ForwardConnectionEventAsync(@event));
+            }
+            return Task.CompletedTask;
+        }
+
+        private void QueueWatchWork(Func<Task> work)
+        {
             lock (_syncRoot)
             {
-                if (_disposed) return Task.CompletedTask;
+                if (_disposed) return;
+                // Keep watch order without making ZooKeeper's event task wait for
+                // work that can close the session and wait for that same task.
+                _watchWork = _watchWork.ContinueWith(_ => RunWatchWorkAsync(work),
+                    CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default).Unwrap();
             }
-            if (@event.getState() == Event.KeeperState.SyncConnected
-                && (@event.get_Type() == Event.EventType.NodeChildrenChanged
-                    || @event.get_Type() == Event.EventType.NodeDeleted
-                    || @event.get_Type() == Event.EventType.NodeCreated))
+        }
+
+        private async Task RunWatchWorkAsync(Func<Task> work)
+        {
+            lock (_syncRoot)
             {
-                return NotifyChangedAsync(@event.getPath());
+                if (_disposed) return;
             }
-            return ForwardConnectionEventAsync(@event);
+            try { await work().ConfigureAwait(false); }
+            catch (Exception error) { MyLogger.LogWarning($"[ProviderWatch] {error.Message}"); }
         }
 
         private async Task ForwardConnectionEventAsync(WatchedEvent @event)
         {
             await _connectionWatcher.process(@event).ConfigureAwait(false);
-            if (@event.get_Type() != Event.EventType.None
-                || @event.getState() != Event.KeeperState.SyncConnected)
+            if (@event.get_Type() != Watcher.Event.EventType.None
+                || @event.getState() != Watcher.Event.KeeperState.SyncConnected)
                 return;
             await RecoverPendingWatchesAsync().ConfigureAwait(false);
         }
 
         private void OnDefaultConnectionEvent(WatchedEvent @event)
         {
-            if (@event?.get_Type() == Event.EventType.None
-                && @event.getState() == Event.KeeperState.SyncConnected)
-                _ = RecoverPendingWatchesAsync();
+            if (@event?.get_Type() == Watcher.Event.EventType.None
+                && @event.getState() == Watcher.Event.KeeperState.SyncConnected)
+                QueueWatchWork(RecoverPendingWatchesAsync);
         }
 
         private async Task RecoverPendingWatchesAsync()
@@ -228,7 +270,7 @@ namespace DubboNet.Registry
             {
                 if (_disposed) return;
                 foreach (string service in _pendingWatchRecovery)
-                    if (_watchers.TryGetValue($"{_rootPath}{service}{ZooKeeperRegistryPaths.ProvidersSuffix}", out var registration))
+                    if (_watchers.TryGetValue(GetProviderPath(service), out var registration))
                         pending.Add(registration);
             }
             foreach (WatchRegistration registration in pending)
@@ -265,8 +307,7 @@ namespace DubboNet.Registry
         {
             lock (_syncRoot)
             {
-                _watchers.Remove($"{_rootPath}{serviceName}");
-                _watchers.Remove($"{_rootPath}{serviceName}{ZooKeeperRegistryPaths.ProvidersSuffix}");
+                _watchers.Remove(GetProviderPath(serviceName));
                 _pendingWatchRecovery.Remove(serviceName);
             }
         }
@@ -293,11 +334,13 @@ namespace DubboNet.Registry
                 return Failure(serviceName, ProviderRegistrySnapshotState.InvalidRequest,
                     "Provider service name cannot be empty.");
 
-            string servicePath = $"{_rootPath}{serviceName}";
-            string providerPath = servicePath + ZooKeeperRegistryPaths.ProvidersSuffix;
+            if (serviceName.IndexOf('/') >= 0)
+                return Failure(serviceName, ProviderRegistrySnapshotState.InvalidRequest,
+                    "ZooKeeper provider discovery requires a service name, not a path.");
+
+            string providerPath = GetProviderPath(serviceName);
             try
             {
-                org.apache.zookeeper.common.PathUtils.validatePath(servicePath);
                 org.apache.zookeeper.common.PathUtils.validatePath(providerPath);
             }
             catch (ArgumentException error)
@@ -307,9 +350,8 @@ namespace DubboNet.Registry
 
             // Retain routing even if the first network read fails. No parent
             // listing is required: an existence watch works on a missing path.
-            RegisterWatch(servicePath, serviceName, onChanged);
             RegisterWatch(providerPath, serviceName, onChanged);
-            ProviderRegistrySnapshot snapshot = await ReadSnapshotAsync(serviceName, onChanged)
+            ProviderRegistrySnapshot snapshot = await ReadSnapshotAsync(serviceName, providerPath)
                 .ConfigureAwait(false);
             if (snapshot.IsRetryable)
             {
@@ -323,7 +365,7 @@ namespace DubboNet.Registry
                     // Repair is already a registry read. Publish its result when it
                     // succeeds so a consumed one-shot notification cannot leave stale
                     // routes waiting indefinitely for another event or reconnection.
-                    ProviderRegistrySnapshot repaired = await ReadSnapshotAsync(serviceName, onChanged)
+                    ProviderRegistrySnapshot repaired = await ReadSnapshotAsync(serviceName, providerPath)
                         .ConfigureAwait(false);
                     if (!repaired.IsRetryable) snapshot = repaired;
                 }
@@ -341,21 +383,16 @@ namespace DubboNet.Registry
             return snapshot;
         }
 
-        private async Task<ProviderRegistrySnapshot> ReadSnapshotAsync(
-            string serviceName,
-            Func<ProviderRegistryChange, Task> onChanged)
+        private string GetProviderPath(string serviceName) =>
+            $"{_rootPath}{serviceName}{ZooKeeperRegistryPaths.ProvidersSuffix}";
+
+        private async Task<ProviderRegistrySnapshot> ReadSnapshotAsync(string serviceName, string fullPath)
         {
             ThrowIfDisposed();
-            if (onChanged == null) throw new ArgumentNullException(nameof(onChanged));
-            if (string.IsNullOrWhiteSpace(serviceName))
-                return Failure(serviceName, ProviderRegistrySnapshotState.InvalidRequest,
-                    "Provider service name cannot be empty.");
-
-            string fullPath = $"{_rootPath}{serviceName}{ZooKeeperRegistryPaths.ProvidersSuffix}";
             try
             {
                 Stat stat = await _zookeeper
-                    .ExistsAsync(fullPath, retryTime: 0, watcher: this).ConfigureAwait(false);
+                    .ExistsAsync(fullPath, retryTime: 0, watcher: _nodeWatcher).ConfigureAwait(false);
                 if (stat == null)
                 {
                     return Failure(serviceName,
@@ -365,9 +402,8 @@ namespace DubboNet.Registry
 
                 if (stat.getNumChildren() > 0)
                     _onRegistryRecovered();
-                RegisterWatch(fullPath, serviceName, onChanged);
                 IReadOnlyList<string> children = await _zookeeper
-                    .GetChildrenAsync(fullPath, retryTime: 0, watcher: this)
+                    .GetChildrenAsync(fullPath, retryTime: 0, watcher: _nodeWatcher)
                     .ConfigureAwait(false);
                 if (children == null)
                 {
@@ -376,7 +412,7 @@ namespace DubboNet.Registry
                     // re-arm its existence watch instead of misreporting a
                     // transient backend outage.
                     Stat current = await _zookeeper
-                        .ExistsAsync(fullPath, retryTime: 0, watcher: this)
+                        .ExistsAsync(fullPath, retryTime: 0, watcher: _nodeWatcher)
                         .ConfigureAwait(false);
                     return current == null
                         ? Failure(serviceName, ProviderRegistrySnapshotState.Empty,
