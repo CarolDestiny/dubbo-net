@@ -259,6 +259,11 @@ namespace DubboNet.Clients
 
         private readonly Dictionary<string, ProviderSnapshotApplication> _providerSnapshotSequences =
             new Dictionary<string, ProviderSnapshotApplication>(StringComparer.Ordinal);
+        // Metadata creates its cache entry before resolving providers. This marker
+        // protects that acquisition window without evaluating a shared Lazy under
+        // the application/cleanup lock.
+        private readonly Dictionary<string, int> _metadataProviderLookups =
+            new Dictionary<string, int>(StringComparer.Ordinal);
 
         internal bool IsDisposed => Volatile.Read(ref _disposeStarted) != 0;
         private int _disposeStarted;
@@ -1283,6 +1288,7 @@ namespace DubboNet.Clients
             lock (_providerSnapshotSequences)
             {
                 if (IsDisposed || _providerSnapshotSequences.ContainsKey(serviceName)
+                    || _metadataProviderLookups.ContainsKey(serviceName)
                     || _providerDiscovery.HasPendingLookup(serviceName)
                     || HasServiceDriver(serviceName) || HasCachedMetadata(serviceName))
                     return;
@@ -1327,21 +1333,35 @@ namespace DubboNet.Clients
         private async Task<IReadOnlyList<DubboServiceEndPointInfo>>
             GetProviderEndPointsForMetadataAsync(string serviceName)
         {
-            Task<ProviderRegistrySnapshot> lookup;
             lock (_providerSnapshotSequences)
             {
-                // The metadata manager creates its cache entry before resolving providers.
-                // Starting under the cleanup guard ensures an earlier release finishes
-                // before we register; subsequent releases observe the cache interest.
-                lookup = DiscoverProvidersAsync(serviceName);
+                // The metadata manager creates its cache entry before this resolver.
+                // Mark the acquisition while holding the cleanup guard, then release
+                // the guard before starting or joining the shared Lazy lookup.
+                ThrowIfDisposed();
+                _metadataProviderLookups.TryGetValue(serviceName, out int readers);
+                _metadataProviderLookups[serviceName] = readers + 1;
             }
-            ProviderRegistrySnapshot result = await lookup.ConfigureAwait(false);
-            if (result.State != ProviderRegistrySnapshotState.Available || result.EndPoints.Count == 0)
+            try
             {
-                throw new DubboMetadataException(
-                    $"Can not discover providers for '{serviceName}': {result.ErrorInfo}");
+                ProviderRegistrySnapshot result = await DiscoverProvidersAsync(serviceName)
+                    .ConfigureAwait(false);
+                if (result.State != ProviderRegistrySnapshotState.Available || result.EndPoints.Count == 0)
+                {
+                    throw new DubboMetadataException(
+                        $"Can not discover providers for '{serviceName}': {result.ErrorInfo}");
+                }
+                return result.EndPoints;
             }
-            return result.EndPoints;
+            finally
+            {
+                lock (_providerSnapshotSequences)
+                {
+                    if (--_metadataProviderLookups[serviceName] == 0)
+                        _metadataProviderLookups.Remove(serviceName);
+                    ReleaseUnusedProviderSubscription(serviceName);
+                }
+            }
         }
 
         private async Task HandleProviderRegistryChangedAsync(string serviceName)

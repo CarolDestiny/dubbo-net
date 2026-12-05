@@ -95,6 +95,65 @@ public sealed class ZooKeeperWatchRecoveryTest
     }
 
     [Fact]
+    public async Task RecoveryCallbackDoesNotReenterTheSharedLookup()
+    {
+        var backend = new OneShotZooKeeper();
+        ProviderDiscovery? discovery = null;
+        var callbackStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var nestedResult = new TaskCompletionSource<ProviderRegistrySnapshot>(TaskCreationOptions.RunContinuationsAsynchronously);
+        int callbacks = 0;
+        discovery = ProviderDiscovery.ForZooKeeper(backend, "/dubbo/", new ConnectionWatcher(), () =>
+        {
+            if (Interlocked.Exchange(ref callbacks, 1) != 0) return;
+            callbackStarted.TrySetResult();
+            _ = ReadNestedAsync();
+        }, _ => Task.CompletedTask, new ProviderRegistryRetryPolicy(maxAttempts: 1));
+        async Task ReadNestedAsync()
+        {
+            try
+            {
+                nestedResult.TrySetResult(await discovery!.GetProviderEndPointsAsync(Service));
+            }
+            catch (Exception exception)
+            {
+                nestedResult.TrySetException(exception);
+            }
+        }
+        using (discovery)
+        {
+            Assert.Equal(ProviderRegistrySnapshotState.Available,
+                (await discovery.GetProviderEndPointsAsync(Service)).State);
+            await callbackStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal(ProviderRegistrySnapshotState.Available,
+                (await nestedResult.Task.WaitAsync(TimeSpan.FromSeconds(5))).State);
+        }
+    }
+
+    [Fact]
+    public async Task SessionExpiryMarksActiveWatchesForRecovery()
+    {
+        var backend = new OneShotZooKeeper();
+        ProviderDiscovery? discovery = null;
+        var refreshed = new TaskCompletionSource<ProviderRegistrySnapshot>(TaskCreationOptions.RunContinuationsAsynchronously);
+        discovery = ProviderDiscovery.ForZooKeeper(backend, "/dubbo/", new ConnectionWatcher(), () => { },
+            async service => refreshed.TrySetResult(await discovery!.GetProviderEndPointsAsync(service)),
+            new ProviderRegistryRetryPolicy(maxAttempts: 1));
+        using (discovery)
+        {
+            Assert.Equal(ProviderRegistrySnapshotState.Available,
+                (await discovery.GetProviderEndPointsAsync(Service)).State);
+            backend.Children.Clear();
+            backend.Children.Add(Uri.EscapeDataString("tri://127.0.0.1:23457/demo.Service"));
+            backend.NotifyState(Watcher.Event.KeeperState.Expired);
+            backend.NotifyConnected();
+            ProviderRegistrySnapshot recovered = await refreshed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal(ProviderRegistrySnapshotState.Available, recovered.State);
+            Assert.Equal(23457, Assert.Single(recovered.EndPoints).EndPoint.Port);
+            Assert.True(backend.HasChildrenWatch);
+        }
+    }
+
+    [Fact]
     public async Task InitialFailureStillRegistersWatchRoutingAndDisposalStopsDispatch()
     {
         var backend = new OneShotZooKeeper { ExistsFailures = 1 };
@@ -155,7 +214,10 @@ public sealed class ZooKeeperWatchRecoveryTest
         }
     }
 
-    private static WatchedEvent Event(Watcher.Event.EventType type, string? path)
+    private static WatchedEvent Event(
+        Watcher.Event.EventType type,
+        string? path,
+        Watcher.Event.KeeperState state = Watcher.Event.KeeperState.SyncConnected)
     {
         // ZooKeeperNetEx keeps its event constructors internal.
         var constructor = typeof(WatchedEvent).GetConstructors(
@@ -163,7 +225,7 @@ public sealed class ZooKeeperWatchRecoveryTest
             .Single(c => c.GetParameters().Length == 3);
         object?[] args = constructor.GetParameters().Select(p =>
             p.ParameterType == typeof(Watcher.Event.EventType) ? (object)type :
-            p.ParameterType == typeof(Watcher.Event.KeeperState) ? Watcher.Event.KeeperState.SyncConnected :
+            p.ParameterType == typeof(Watcher.Event.KeeperState) ? state :
             (object?)path).ToArray();
         return (WatchedEvent)constructor.Invoke(args);
     }
@@ -179,7 +241,9 @@ public sealed class ZooKeeperWatchRecoveryTest
         public bool IsConnected { get; set; } = true;
         public event Action<WatchedEvent>? ConnectionStateChanged;
         internal int ConnectionListeners => ConnectionStateChanged?.GetInvocationList().Length ?? 0;
-        internal void NotifyConnected() => ConnectionStateChanged?.Invoke(Event(Watcher.Event.EventType.None, null));
+        internal void NotifyConnected() => NotifyState(Watcher.Event.KeeperState.SyncConnected);
+        internal void NotifyState(Watcher.Event.KeeperState state) =>
+            ConnectionStateChanged?.Invoke(Event(Watcher.Event.EventType.None, null, state));
         internal string? Failure { get; set; }
         internal int ExistsFailures { get; set; }
         internal List<string> Children { get; } = new()

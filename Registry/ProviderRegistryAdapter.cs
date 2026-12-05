@@ -140,6 +140,32 @@ namespace DubboNet.Registry
             internal Func<ProviderRegistryChange, Task> Callback { get; set; }
         }
 
+        private sealed class WeakRegistryWatcher : Watcher, IProviderChangeWatch
+        {
+            private readonly WeakReference<ZooKeeperProviderRegistry> _owner;
+
+            internal WeakRegistryWatcher(ZooKeeperProviderRegistry owner) =>
+                _owner = new WeakReference<ZooKeeperProviderRegistry>(owner);
+
+            public override Task process(WatchedEvent @event)
+            {
+                return _owner.TryGetTarget(out ZooKeeperProviderRegistry owner)
+                    ? owner.process(@event)
+                    : Task.CompletedTask;
+            }
+
+            public Task NotifyChangedAsync(string path) =>
+                _owner.TryGetTarget(out ZooKeeperProviderRegistry owner)
+                    ? owner.NotifyChangedAsync(path)
+                    : Task.CompletedTask;
+
+            internal void NotifyRecovery()
+            {
+                if (_owner.TryGetTarget(out ZooKeeperProviderRegistry owner))
+                    owner.NotifyRegistryRecovered();
+            }
+        }
+
         // The shared connection must not keep an abandoned client alive through
         // this adapter's watcher and callbacks. This observer owns only a weak target.
         private sealed class ConnectionObserver
@@ -165,6 +191,7 @@ namespace DubboNet.Registry
 
         private readonly ConnectionObserver _connectionObserver;
         private readonly IProviderZooKeeper _zookeeper;
+        private readonly WeakRegistryWatcher _registryWatcher;
         private readonly string _rootPath;
         private readonly Watcher _connectionWatcher;
         private readonly Action _onRegistryRecovered;
@@ -173,6 +200,8 @@ namespace DubboNet.Registry
             new Dictionary<string, WatchRegistration>(StringComparer.Ordinal);
         private readonly HashSet<string> _pendingWatchRecovery = new HashSet<string>(StringComparer.Ordinal);
         private bool _disposed;
+        private bool _recoverySignaled;
+        private long _watchGeneration;
 
         internal ZooKeeperProviderRegistry(
             IProviderZooKeeper zookeeper,
@@ -181,6 +210,7 @@ namespace DubboNet.Registry
             Action onRegistryRecovered)
         {
             _zookeeper = zookeeper ?? throw new ArgumentNullException(nameof(zookeeper));
+            _registryWatcher = new WeakRegistryWatcher(this);
             _rootPath = rootPath ?? throw new ArgumentNullException(nameof(rootPath));
             _connectionWatcher = connectionWatcher ?? throw new ArgumentNullException(nameof(connectionWatcher));
             _onRegistryRecovered = onRegistryRecovered ?? throw new ArgumentNullException(nameof(onRegistryRecovered));
@@ -207,6 +237,11 @@ namespace DubboNet.Registry
 
         private async Task ForwardConnectionEventAsync(WatchedEvent @event)
         {
+            if (@event.get_Type() == Event.EventType.None
+                && (@event.getState() == Event.KeeperState.Disconnected
+                    || @event.getState() == Event.KeeperState.Expired
+                    || @event.getState() == Event.KeeperState.AuthFailed))
+                MarkAllWatchesPending();
             await _connectionWatcher.process(@event).ConfigureAwait(false);
             if (@event.get_Type() != Event.EventType.None
                 || @event.getState() != Event.KeeperState.SyncConnected)
@@ -216,9 +251,43 @@ namespace DubboNet.Registry
 
         private void OnDefaultConnectionEvent(WatchedEvent @event)
         {
-            if (@event?.get_Type() == Event.EventType.None
-                && @event.getState() == Event.KeeperState.SyncConnected)
-                _ = RecoverPendingWatchesAsync();
+            if (@event == null || @event.get_Type() != Event.EventType.None)
+                return;
+
+            if (@event.getState() == Event.KeeperState.Disconnected
+                || @event.getState() == Event.KeeperState.AuthFailed
+                || @event.getState() == Event.KeeperState.Expired)
+            {
+                _ = ForwardConnectionEventSafelyAsync(@event);
+            }
+            else if (@event.getState() == Event.KeeperState.SyncConnected)
+            {
+                _ = ForwardConnectionEventSafelyAsync(@event);
+            }
+        }
+
+        private void MarkAllWatchesPending()
+        {
+            lock (_syncRoot)
+            {
+                if (_disposed) return;
+                _recoverySignaled = false;
+                _watchGeneration++;
+                foreach (WatchRegistration registration in _watchers.Values)
+                    _pendingWatchRecovery.Add(registration.ServiceName);
+            }
+        }
+
+        private async Task ForwardConnectionEventSafelyAsync(WatchedEvent @event)
+        {
+            try
+            {
+                await ForwardConnectionEventAsync(@event).ConfigureAwait(false);
+            }
+            catch (Exception exception)
+            {
+                MyLogger.LogWarning($"[ProviderWatchRecovery] connection event failed: {exception.Message}");
+            }
         }
 
         private async Task RecoverPendingWatchesAsync()
@@ -309,6 +378,8 @@ namespace DubboNet.Registry
             // listing is required: an existence watch works on a missing path.
             RegisterWatch(servicePath, serviceName, onChanged);
             RegisterWatch(providerPath, serviceName, onChanged);
+            long watchGeneration;
+            lock (_syncRoot) watchGeneration = _watchGeneration;
             ProviderRegistrySnapshot snapshot = await ReadSnapshotAsync(serviceName, onChanged)
                 .ConfigureAwait(false);
             if (snapshot.IsRetryable)
@@ -333,7 +404,7 @@ namespace DubboNet.Registry
             lock (_syncRoot)
             {
                 if (_disposed) throw new ObjectDisposedException(nameof(ZooKeeperProviderRegistry));
-                if (snapshot.IsUsable)
+                if (snapshot.IsUsable && watchGeneration == _watchGeneration)
                     _pendingWatchRecovery.Remove(serviceName);
                 else
                     _pendingWatchRecovery.Add(serviceName);
@@ -355,7 +426,7 @@ namespace DubboNet.Registry
             try
             {
                 Stat stat = await _zookeeper
-                    .ExistsAsync(fullPath, retryTime: 0, watcher: this).ConfigureAwait(false);
+                    .ExistsAsync(fullPath, retryTime: 0, watcher: _registryWatcher).ConfigureAwait(false);
                 if (stat == null)
                 {
                     return Failure(serviceName,
@@ -364,10 +435,10 @@ namespace DubboNet.Registry
                 }
 
                 if (stat.getNumChildren() > 0)
-                    _onRegistryRecovered();
+                    QueueRegistryRecovered();
                 RegisterWatch(fullPath, serviceName, onChanged);
                 IReadOnlyList<string> children = await _zookeeper
-                    .GetChildrenAsync(fullPath, retryTime: 0, watcher: this)
+                    .GetChildrenAsync(fullPath, retryTime: 0, watcher: _registryWatcher)
                     .ConfigureAwait(false);
                 if (children == null)
                 {
@@ -376,7 +447,7 @@ namespace DubboNet.Registry
                     // re-arm its existence watch instead of misreporting a
                     // transient backend outage.
                     Stat current = await _zookeeper
-                        .ExistsAsync(fullPath, retryTime: 0, watcher: this)
+                        .ExistsAsync(fullPath, retryTime: 0, watcher: _registryWatcher)
                         .ConfigureAwait(false);
                     return current == null
                         ? Failure(serviceName, ProviderRegistrySnapshotState.Empty,
@@ -448,6 +519,33 @@ namespace DubboNet.Registry
             {
                 return Failure(serviceName, ProviderRegistrySnapshotState.Unavailable,
                     $"can not get [{serviceName}] from ZooKeeper: {exception.Message}");
+            }
+        }
+
+        private void QueueRegistryRecovered()
+        {
+            lock (_syncRoot)
+            {
+                if (_disposed || _recoverySignaled) return;
+                _recoverySignaled = true;
+            }
+            // Do not run recovery inside a shared Lazy factory. The queued work also
+            // holds only the weak watcher, so it cannot retain a disposed client.
+            WeakRegistryWatcher watcher = _registryWatcher;
+            _ = Task.Run(() => watcher.NotifyRecovery());
+        }
+
+        private void NotifyRegistryRecovered()
+        {
+            lock (_syncRoot)
+                if (_disposed) return;
+            try
+            {
+                _onRegistryRecovered();
+            }
+            catch (Exception exception)
+            {
+                MyLogger.LogWarning($"[ProviderWatchRecovery] registry recovery callback failed: {exception.Message}");
             }
         }
 

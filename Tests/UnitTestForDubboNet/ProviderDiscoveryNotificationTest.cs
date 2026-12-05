@@ -52,9 +52,11 @@ public sealed class ProviderDiscoveryNotificationTest
             Task<ProviderRegistrySnapshot> first = discovery.GetProviderEndPointsAsync(Service);
             await adapter.NotifyAsync();
             adapter.Pending.TrySetException(new IOException("first read failed"));
-            await Assert.ThrowsAsync<IOException>(() => first);
+            ProviderRegistrySnapshot retried = await first;
+            Assert.Equal(ProviderRegistrySnapshotState.Empty, retried.State);
+            Assert.Equal("current", retried.ErrorInfo);
             Assert.Equal("current", (await refreshed.Task.WaitAsync(TimeSpan.FromSeconds(5))).ErrorInfo);
-            Assert.Equal(2, adapter.Reads);
+            Assert.Equal(3, adapter.Reads); // The faulted read is retried after the overlapping notification.
         }
     }
 

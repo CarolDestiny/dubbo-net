@@ -288,8 +288,9 @@ public partial class BinaryTripleHttp2Test
         await failing.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Equal(1, fixture.SnapshotApplications.Count);
         failing.Fail(new InvalidOperationException("injected registry failure"));
-        await Assert.ThrowsAsync<InvalidOperationException>(() => refresh);
+        await refresh.WaitAsync(TimeSpan.FromSeconds(5)); // Adapter exceptions use the discovery retry budget.
         Assert.Empty(fixture.SnapshotApplications);
+        await AssertSuccessfulCallAsync(fixture.Client);
 
         RegistryRead pending = fixture.Registry.PauseNextRead();
         refresh = fixture.Client.ReflushProviderAsync("demo.Service");

@@ -197,6 +197,38 @@ public sealed class ProviderDiscoveryRetryTest
         Assert.Equal(1, adapter.Calls);
     }
 
+    [Fact]
+    public async Task AdapterExceptionsBecomeUnavailableAndUseTheRetryBudget()
+    {
+        var adapter = new ThrowingAdapter();
+        using var discovery = ProviderDiscovery.ForAdapter(
+            adapter,
+            _ => Task.CompletedTask,
+            new ProviderRegistryRetryPolicy(
+                maxAttempts: 2,
+                delayAsync: _ => Task.CompletedTask,
+                nextJitter: () => 0.5));
+
+        ProviderRegistrySnapshot result = await discovery.GetProviderEndPointsAsync(ServiceName);
+
+        Assert.Equal(ProviderRegistrySnapshotState.Unavailable, result.State);
+        Assert.Equal(2, adapter.Calls);
+        Assert.Contains("adapter failure", result.ErrorInfo);
+    }
+
+    private sealed class ThrowingAdapter : IProviderRegistryAdapter
+    {
+        internal int Calls { get; private set; }
+        public Task<ProviderRegistrySnapshot> GetSnapshotAsync(
+            string serviceName,
+            Func<ProviderRegistryChange, Task> onChanged)
+        {
+            Calls++;
+            throw new InvalidOperationException("adapter failure");
+        }
+        public void Dispose() { }
+    }
+
     private static ProviderRegistrySnapshot Snapshot(
         ProviderRegistrySnapshotState state,
         string? errorInfo = null) =>

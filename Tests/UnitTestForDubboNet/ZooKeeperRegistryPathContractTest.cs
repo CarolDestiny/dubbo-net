@@ -273,9 +273,9 @@ namespace UnitTestForDubboNet
             zooKeeper.Children!.Add(Uri.EscapeDataString(
                 "dubbo://127.0.0.1:20880/com.foo.Service?application=demo"));
             var watcher = new DubboClientZookeeperWatcher(null!);
-            int recoveries = 0;
+            var recovered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             using var discovery = ProviderDiscovery.ForZooKeeper(zooKeeper, "/apps/", watcher,
-                () => recoveries++);
+                () => recovered.TrySetResult());
 
             var result = await discovery.GetProviderEndPointsAsync("com.foo.Service");
 
@@ -288,7 +288,7 @@ namespace UnitTestForDubboNet
             Assert.NotEmpty(zooKeeper.ExistsRetryTimes);
             Assert.All(zooKeeper.ExistsRetryTimes, retryTime => Assert.Equal(0, retryTime));
             Assert.All(zooKeeper.ChildrenRetryTimes, retryTime => Assert.Equal(0, retryTime));
-            Assert.Equal(1, recoveries);
+            await recovered.Task.WaitAsync(TimeSpan.FromSeconds(5));
         }
 
         [Fact]
@@ -483,9 +483,9 @@ namespace UnitTestForDubboNet
                 return Task.FromResult<IReadOnlyList<string>>(null!);
             };
             zooKeeper.Nodes[providerPath] = NodeWithChildren(1);
-            int recoveries = 0;
+            var recovered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             using var discovery = ProviderDiscovery.ForZooKeeper(zooKeeper, "/apps/",
-                new DubboClientZookeeperWatcher(null!), () => recoveries++);
+                new DubboClientZookeeperWatcher(null!), () => recovered.TrySetResult());
 
             var result = await discovery.GetProviderEndPointsAsync("com.foo.Service");
 
@@ -495,7 +495,7 @@ namespace UnitTestForDubboNet
             Assert.Equal(1, zooKeeper.ChildrenReads);
             Assert.All(zooKeeper.ExistsRetryTimes, retryTime => Assert.Equal(0, retryTime));
             Assert.All(zooKeeper.ChildrenRetryTimes, retryTime => Assert.Equal(0, retryTime));
-            Assert.Equal(1, recoveries);
+            await recovered.Task.WaitAsync(TimeSpan.FromSeconds(5));
             Assert.Equal(new[] { providerPath, providerPath }, zooKeeper.ExistenceWatchPaths);
         }
 

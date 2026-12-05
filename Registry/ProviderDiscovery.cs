@@ -244,8 +244,23 @@ namespace DubboNet.Registry
             for (int attempt = 1; attempt <= _retryPolicy.MaxAttempts; attempt++)
             {
                 ThrowIfDisposed();
-                snapshot = await _adapter.GetSnapshotAsync(serviceName, _onChanged)
-                    .ConfigureAwait(false);
+                try
+                {
+                    snapshot = await _adapter.GetSnapshotAsync(serviceName, _onChanged)
+                        .ConfigureAwait(false);
+                }
+                catch (ObjectDisposedException)
+                {
+                    throw;
+                }
+                catch (Exception exception)
+                {
+                    snapshot = new ProviderRegistrySnapshot(
+                        serviceName,
+                        Array.Empty<DubboServiceEndPointInfo>(),
+                        ProviderRegistrySnapshotState.Unavailable,
+                        $"Provider registry lookup failed: {exception.Message}");
+                }
                 if (snapshot == null || !snapshot.IsRetryable
                     || attempt == _retryPolicy.MaxAttempts)
                 {

@@ -88,10 +88,10 @@ public partial class BinaryTripleHttp2Test
         fixture.Registry.SetFailure(ProviderRegistrySnapshotState.Empty);
 
         await fixture.Client.ReLoadDubboDriverCollection().WaitAsync(TimeSpan.FromSeconds(5));
-        Assert.Equal(2, reads);
+        Assert.Equal(3, reads); // The first adapter exception consumes one retry before the next service.
         Assert.Empty(fixture.SnapshotApplications);
         await fixture.Client.ReLoadDubboDriverCollection().WaitAsync(TimeSpan.FromSeconds(5));
-        Assert.Equal(4, reads);
+        Assert.Equal(5, reads);
     }
 
     [Fact]

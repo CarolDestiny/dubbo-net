@@ -143,6 +143,87 @@ public sealed class ProviderSubscriptionLifetimeTest
         backend.Connected();
     }
 
+    [Fact]
+    public async Task MetadataDiscoveryDoesNotHoldApplicationLockWhileStartingSharedLookup()
+    {
+        using var fixture = new ClientFixture();
+        var adapterField = typeof(ProviderDiscovery).GetField("_adapter", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        ((IProviderRegistryAdapter)adapterField.GetValue(fixture.Discovery)!).Dispose();
+        var adapter = new RecoveryReentrantAdapter(fixture);
+        adapterField.SetValue(fixture.Discovery, adapter);
+
+        var method = typeof(DubboClient).GetMethod("GetProviderEndPointsForMetadataAsync",
+            BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var task = (Task<IReadOnlyList<DubboServiceEndPointInfo>>)method.Invoke(
+            fixture.Client, new object[] { "demo.Reentrant" })!;
+        IReadOnlyList<DubboServiceEndPointInfo> endpoints =
+            await task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Equal(12345, Assert.Single(endpoints).EndPoint.Port);
+        Assert.True(adapter.LockAvailable, "Discovery factory blocked a recovery thread from entering the cleanup guard.");
+    }
+
+    [Fact]
+    public void RegistryWatchDoesNotKeepDisposedClientAlive()
+    {
+        var backend = new Backend();
+        WeakReference abandoned = CreateClientWithRegisteredWatch(backend);
+        Assert.NotNull(backend.ExistsWatcher);
+        for (int i = 0; i < 5 && abandoned.IsAlive; i++)
+        {
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            GC.Collect();
+        }
+        Assert.False(abandoned.IsAlive);
+        GC.KeepAlive(backend); // The simulated shared SDK must outlive the collection check.
+    }
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    private static WeakReference CreateClientWithRegisteredWatch(Backend backend)
+    {
+        var client = new DubboClient("127.0.0.1:1", new DubboClient.DubboClientConf
+        {
+            ProviderDiscoveryMaxAttempts = 1
+        });
+        var discovery = (ProviderDiscovery)typeof(DubboClient)
+            .GetField("_providerDiscovery", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .GetValue(client)!;
+        var adapter = typeof(ProviderDiscovery).GetField("_adapter",
+            BindingFlags.Instance | BindingFlags.NonPublic)!;
+        ((IProviderRegistryAdapter)adapter.GetValue(discovery)!).Dispose();
+        adapter.SetValue(discovery, new ZooKeeperProviderRegistry(backend, "/dubbo/",
+            new PassiveWatcher(), () => GC.KeepAlive(client)));
+        client.ReflushProviderAsync("demo.Leaked").GetAwaiter().GetResult();
+        client.Dispose();
+        return new WeakReference(client);
+    }
+
+    private sealed class RecoveryReentrantAdapter : IProviderRegistryAdapter
+    {
+        private readonly ClientFixture _fixture;
+        internal bool LockAvailable { get; private set; }
+        internal RecoveryReentrantAdapter(ClientFixture fixture) => _fixture = fixture;
+        public Task<ProviderRegistrySnapshot> GetSnapshotAsync(
+            string serviceName, Func<ProviderRegistryChange, Task> onChanged)
+        {
+            object cleanupGuard = typeof(DubboClient).GetField("_providerSnapshotSequences",
+                BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(_fixture.Client)!;
+            var recoveryThread = new Thread(() =>
+            {
+                LockAvailable = Monitor.TryEnter(cleanupGuard, TimeSpan.FromSeconds(1));
+                if (LockAvailable) Monitor.Exit(cleanupGuard);
+            }) { IsBackground = true };
+            recoveryThread.Start();
+            Assert.True(recoveryThread.Join(TimeSpan.FromSeconds(5)));
+            var endpoint = DubboServiceEndPointInfo.GetDubboServiceEndPointInfo(
+                new Uri("tri://127.0.0.1:12345/demo.Reentrant"));
+            return Task.FromResult(new ProviderRegistrySnapshot(
+                serviceName, new[] { endpoint }, ProviderRegistrySnapshotState.Available));
+        }
+        public void Dispose() { }
+    }
+
     [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
     private static WeakReference CreateAbandonedClient(Backend backend)
     {
@@ -263,8 +344,11 @@ public sealed class ProviderSubscriptionLifetimeTest
         internal int Reads { get; private set; }
         internal TaskCompletionSource<Stat>? Pause { get; set; }
         internal TaskCompletionSource<bool> Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal Watcher? ExistsWatcher { get; private set; }
+        internal Watcher? ChildrenWatcher { get; private set; }
         public async Task<Stat> ExistsAsync(string path, int retryTime, Watcher? watcher = null)
         {
+            ExistsWatcher = watcher;
             Reads++;
             if (Unavailable) throw new IOException("registry temporarily unavailable");
             if (Pause != null)
@@ -274,10 +358,13 @@ public sealed class ProviderSubscriptionLifetimeTest
             }
             return HasProvider ? new Stat(1, 2, 3, 4, 5, 6, 7, 8, 9, 1, 11) : null!;
         }
-        public Task<IReadOnlyList<string>> GetChildrenAsync(string path, int retryTime, Watcher watcher) =>
-            Task.FromResult<IReadOnlyList<string>>(HasProvider
+        public Task<IReadOnlyList<string>> GetChildrenAsync(string path, int retryTime, Watcher watcher)
+        {
+            ChildrenWatcher = watcher;
+            return Task.FromResult<IReadOnlyList<string>>(HasProvider
                 ? new[] { Uri.EscapeDataString($"tri://127.0.0.1:12345/{path.Split('/')[2]}") }
                 : Array.Empty<string>());
+        }
         internal void Connected()
         {
             var constructor = typeof(WatchedEvent).GetConstructors(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)
