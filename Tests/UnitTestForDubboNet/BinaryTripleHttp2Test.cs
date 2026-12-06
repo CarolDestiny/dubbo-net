@@ -383,7 +383,8 @@ public class BinaryTripleHttp2Test
         var names = new SubjectAlternativeNameBuilder(); names.AddIpAddress(IPAddress.Loopback);
         request.CertificateExtensions.Add(names.Build());
         using var certificate = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddHours(1));
-        await using var server = await Server.StartAsync(certificate);
+        using var windowsCertificate = OperatingSystem.IsWindows() ? ImportWithUserKey(certificate) : null;
+        await using var server = await Server.StartAsync(windowsCertificate ?? certificate);
         using var handler = new SocketsHttpHandler();
         // Trust only this ephemeral fixture certificate. No production/global TLS
         // validation setting or OS trust store is changed by this test.
@@ -393,6 +394,25 @@ public class BinaryTripleHttp2Test
         var result = await suite.SendQuery(BinaryTripleTransportTest.Invocation);
         Assert.True(result.QuerySuccess, result.ErrorMeaasge);
         Assert.Equal(new Version(2, 0), result.ResponseHttpVersion);
+    }
+
+    private static X509Certificate2 ImportWithUserKey(X509Certificate2 certificate)
+    {
+        // Schannel needs a stored private key. The imported certificate owns the
+        // user key and releases it when disposed.
+        byte[] pfx = certificate.Export(X509ContentType.Pfx);
+        try
+        {
+#if NET10_0_OR_GREATER
+            return X509CertificateLoader.LoadPkcs12(pfx, null, X509KeyStorageFlags.UserKeySet);
+#else
+            return new X509Certificate2(pfx, (string?)null, X509KeyStorageFlags.UserKeySet);
+#endif
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(pfx);
+        }
     }
 
     private sealed class Server : IAsyncDisposable
