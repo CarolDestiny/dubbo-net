@@ -56,6 +56,7 @@ namespace DubboNet.Registry
         private readonly Func<ProviderRegistryChange, Task> _onChanged;
         private readonly ProviderRegistryRetryPolicy _retryPolicy;
         private readonly Action<string> _onLookupCompleted;
+        private readonly Func<Task> _afterLookupAsync;
         private readonly ConcurrentDictionary<string, Lazy<Task<ProviderRegistrySnapshot>>> _inFlight =
             new ConcurrentDictionary<string, Lazy<Task<ProviderRegistrySnapshot>>>(StringComparer.Ordinal);
         private readonly CancellationTokenSource _lifetime = new CancellationTokenSource();
@@ -116,15 +117,18 @@ namespace DubboNet.Registry
         internal static ProviderDiscovery ForAdapter(
             IProviderRegistryAdapter adapter,
             Func<string, Task> onRegistryChanged,
-            ProviderRegistryRetryPolicy retryPolicy = null) =>
-            new ProviderDiscovery(adapter, onRegistryChanged, retryPolicy);
+            ProviderRegistryRetryPolicy retryPolicy = null,
+            Func<Task> onLookupCompletedAsync = null) =>
+            new ProviderDiscovery(adapter, onRegistryChanged, retryPolicy, onLookupCompletedAsync);
 
         private ProviderDiscovery(
             IProviderRegistryAdapter adapter,
             Func<string, Task> onRegistryChanged,
-            ProviderRegistryRetryPolicy retryPolicy)
+            ProviderRegistryRetryPolicy retryPolicy,
+            Func<Task> onLookupCompletedAsync = null)
         {
             _adapter = adapter ?? throw new ArgumentNullException(nameof(adapter));
+            _afterLookupAsync = onLookupCompletedAsync;
             _onChanged = OnRegistryChangedAsync;
             _registryChanged = onRegistryChanged;
             _retryPolicy = retryPolicy ?? ProviderRegistryRetryPolicy.Default;
@@ -233,6 +237,9 @@ namespace DubboNet.Registry
                         serviceName,
                         pending));
                 _onLookupCompleted?.Invoke(serviceName);
+                // Tests can start a fresh lookup before the caller applies this snapshot.
+                if (_afterLookupAsync != null)
+                    await _afterLookupAsync().ConfigureAwait(false);
             }
         }
 

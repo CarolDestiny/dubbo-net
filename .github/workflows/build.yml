@@ -32,6 +32,15 @@ jobs:
       - run: dotnet restore DubboNet.sln
       - run: dotnet build DubboNet.sln --configuration Release --no-restore -p:GeneratePackageOnBuild=false
       - run: dotnet test Tests/UnitTestForDubboNet/UnitTestForDubboNet.csproj --configuration Release --no-build --no-restore -p:GeneratePackageOnBuild=false
+      - name: Verify discovery ordering with one logical processor
+        timeout-minutes: 2
+        env:
+          DOTNET_PROCESSOR_COUNT: '1'
+        run: >-
+          dotnet test Tests/UnitTestForDubboNet/UnitTestForDubboNet.csproj
+          --configuration Release --framework net10.0 --no-build --no-restore
+          --filter 'FullyQualifiedName~SupersededNotificationStillRefreshesMetadataForInstalledReplacement|FullyQualifiedName~SupersededDiscoveryRechecksProtocolBeforeSelectingNewerDriver'
+          -p:GeneratePackageOnBuild=false
       - name: Run the full unit suite against the Standard DLL on .NET 8 and 10
         run: dotnet test Tests/UnitTestForDubboNet/UnitTestForDubboNet.csproj --configuration Release -p:DubboNetTestTargetFramework=netstandard2.0 -p:GeneratePackageOnBuild=false
       - name: Exercise the prepared real NuGet consumers

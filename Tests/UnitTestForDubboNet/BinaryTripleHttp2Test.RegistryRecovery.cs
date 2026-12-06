@@ -404,7 +404,8 @@ public partial class BinaryTripleHttp2Test
         internal DubboClient Client { get; }
         internal ControlledRegistry Registry { get; } = new();
 
-        internal RegistryRecoveryClient(int port, TripleWireMode wireMode = TripleWireMode.Hessian2Wrapper)
+        internal RegistryRecoveryClient(int port, TripleWireMode wireMode = TripleWireMode.Hessian2Wrapper,
+            Func<RegistryRecoveryClient, Task>? onLookupCompletedAsync = null)
         {
             Registry.SetProvider(port);
             Client = new DubboClient("127.0.0.1:1", new DubboClient.DubboClientConf
@@ -431,7 +432,9 @@ public partial class BinaryTripleHttp2Test
                     _refreshes.Writer.TryComplete(error);
                     throw;
                 }
-            }, new ProviderRegistryRetryPolicy(delayAsync: _ => Task.CompletedTask, nextJitter: () => 0.5)));
+            }, new ProviderRegistryRetryPolicy(delayAsync: _ => Task.CompletedTask, nextJitter: () => 0.5),
+                onLookupCompletedAsync: onLookupCompletedAsync == null
+                    ? null : () => onLookupCompletedAsync(this)));
         }
 
         internal SnapshotApplication BeginApplication(string service) => new(this, service);
